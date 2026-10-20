@@ -9,7 +9,7 @@ import { eloRating } from "./eloratings.mjs";
 import { actionPublicBetting } from "./actionnetwork.mjs";
 import { fanduelProps } from "./fanduel.mjs";
 import { COMP, isPhaseSlug, compMeta, clubLeague, groupRules, readConfig } from "./competition.mjs";
-import { teamMatch } from "./teams.mjs";
+import { teamMatch, fold } from "./teams.mjs";
 
 // every competition-specific id lives in competition.mjs — repoint the tool there, not here
 export const BASE = `https://site.api.espn.com/apis/site/v2/sports/soccer/${COMP.espn}`;
@@ -910,6 +910,9 @@ export function buildMatchView(ev, sum, liveOdds, realXG = null, publicBetting =
       players: (e.participants || []).map((p) => p.athlete?.displayName).filter(Boolean).join(", "),
     }));
 
+  // the Plays tab: ESPN's text commentary, every line (same summary call — no extra request)
+  const plays = buildPlays(sum, home, away);
+
   // real xG (FotMob) for display — team totals (incl. xGOT / big chances) + top per-player
   const xg = realXG && typeof realXG.home?.xg === "number"
     ? {
@@ -949,8 +952,159 @@ export function buildMatchView(ev, sum, liveOdds, realXG = null, publicBetting =
     date: ev.date, round, advance, shootoutKicks: shootoutKicks.length ? shootoutKicks : null,
     home: teamObj(home), away: teamObj(away),
     possession, stats, xg, momentum, topPlayers, form, odds, prediction, recs, recsBasis, dominance, valueEdges,
-    publicBetting: publicBetting || null, pregameProj: priors || null, conditions: conditions || null, keepers, corners, group, events,
+    publicBetting: publicBetting || null, pregameProj: priors || null, conditions: conditions || null, keepers, corners, group, events, plays,
   };
+}
+
+// ── PLAY-BY-PLAY: ESPN's `commentary` (one entry per action, ~120–400 a match) as plain rows,
+// newest first. FotMob's page only embeds goals/cards/subs; its text commentary is behind the gated
+// API this app doesn't call, so ESPN is the source. Best-effort: a missing or odd shape → [].
+//
+// kind comes from `play.type.type` first (ESPN's slugs, seen 2026-10-20: goal, shot-on-target,
+// shot-off-target, shot-blocked, yellow-card, red-card, substitution, foul, handball,
+// corner-awarded, offside, kickoff, start-2nd-half, halftime, end-regular-time, start-delay,
+// end-delay; penalty-* and var-* by prefix). Lines with no `play` (added-time notices, "First Half
+// ends", "Match ends") — or a slug not listed — fall back to the text, checked in this order:
+//   /^goal!|own goal/ → goal · /^penalty|penalty conceded/ → penalty (scored → goal) · /\bVAR\b|video review/ → var
+//   /^attempt saved/ → save · /^attempt (missed|blocked)|hits the (post|bar)|crossbar/ → shot
+//   /shown the (yellow|red) card|second yellow/ → card · /^substitution/ → sub
+//   /^foul by|wins a free kick|^handball|dangerous play/ → foul · /^corner,/ → corner
+//   /^offside,/ → offside · /^match ends/ → end · /half ends|half-time|halftime/ → half
+//   /half begins|^kick-?off/ → kickoff · anything else → other
+// A "saved" shot is its own kind because it's the keeper's moment; a goal is never a "save".
+function playKind(slug, text) {
+  const s = String(slug || "").toLowerCase(), t = String(text || "").toLowerCase();
+  if (s) {
+    if (s.startsWith("penalty")) return /scored/.test(s) ? "goal" : "penalty";
+    if (s.startsWith("own-goal") || s.startsWith("goal")) return "goal";
+    if (s.startsWith("var")) return "var";
+    if (s === "shot-on-target" || s === "shot-saved") return "save";
+    if (s.startsWith("shot") || s === "hit-woodwork") return "shot";
+    if (s.endsWith("-card")) return "card";
+    if (s === "substitution") return "sub";
+    if (s === "foul" || s === "handball" || s === "free-kick") return "foul";
+    if (s.startsWith("corner")) return "corner";
+    if (s === "offside") return "offside";
+    if (s === "kickoff" || s.startsWith("start-") && !s.endsWith("delay")) return "kickoff";
+    if (s === "halftime" || s === "end-period" || s === "end-extra-time-first-half") return "half";
+    if (s === "end-regular-time" || s === "full-time" || s === "end-match" || s === "end-extra-time") return "end";
+    if (s.endsWith("delay")) return "other";
+  }
+  if (/^goal!|own goal/.test(t)) return "goal";
+  if (/^penalty|penalty conceded/.test(t)) return /scored|converts/.test(t) ? "goal" : "penalty";
+  if (/\bvar\b|video review/.test(t)) return "var";
+  if (/^attempt saved/.test(t)) return "save";
+  if (/^attempt (missed|blocked)|hits the (post|bar|left post|right post)|crossbar/.test(t)) return "shot";
+  if (/shown the (yellow|red) card|second yellow/.test(t)) return "card";
+  if (/^substitution/.test(t)) return "sub";
+  if (/^foul by|wins a free kick|^handball|dangerous play/.test(t)) return "foul";
+  if (/^corner,/.test(t)) return "corner";
+  if (/^offside,/.test(t)) return "offside";
+  if (/^match ends/.test(t)) return "end";
+  if (/half ends|half-time|halftime/.test(t)) return "half";
+  if (/half begins|^kick-?off/.test(t)) return "kickoff";
+  return "other";
+}
+// "45'+2'" → { base: 45, add: 2 }; "" → null
+function parseMinute(dv) {
+  const mm = String(dv || "").match(/(\d+)\s*'?\s*(?:\+\s*(\d+))?/);
+  return mm ? { base: Number(mm[1]), add: Number(mm[2] || 0) } : null;
+}
+export function buildPlays(sum, home, away) {
+  try {
+    const list = Array.isArray(sum?.commentary) ? sum.commentary : [];
+    if (!list.length) return [];
+    const hId = String(home.team.id), aId = String(away.team.id);
+    // team attribution by ESPN id. Commentary's own `play.team` carries only a displayName (no id,
+    // seen 2026-10-20), so the id comes from the keyEvent with the same play id; failing that, the
+    // name goes through teams.mjs — never a substring test (rule 3).
+    const keyIds = new Set(), keyTeam = new Map(), keyClocks = new Map();
+    for (const e of sum.keyEvents || []) {
+      if (e?.id == null) continue;
+      keyIds.add(String(e.id));
+      if (e.team?.id != null) keyTeam.set(String(e.id), String(e.team.id));
+      const slug = e.type?.type || "";
+      keyClocks.set(`${slug}|${e.clock?.displayValue || ""}`, true);
+    }
+    const hasEnd = (sum.keyEvents || []).some((e) => /^end-|full-time/.test(e?.type?.type || "") && !/delay/.test(e.type.type));
+    const sideOf = (play) => {
+      const id = play?.team?.id != null ? String(play.team.id) : keyTeam.get(String(play?.id));
+      if (id === hId) return "home";
+      if (id === aId) return "away";
+      const nm = play?.team?.displayName || play?.team?.name;
+      if (!nm) return null;
+      const h = teamMatch(nm, home.team.displayName), a = teamMatch(nm, away.team.displayName);
+      return h && !a ? "home" : a && !h ? "away" : null;
+    };
+    // ESPN's sequence is the true order; the numeric key carries the period so the second half's
+    // "45'" kickoff sorts after the first half's "45'+3'". Lines with no play inherit the period
+    // (and, when they have no clock, the key) of the line before them.
+    const rows = list.map((c, i) => (c && typeof c === "object" ? { c, seq: Number.isFinite(Number(c?.sequence)) ? Number(c.sequence) : i } : null))
+      .filter(Boolean).sort((x, y) => x.seq - y.seq);
+    let period = 1, lastSort = 0;
+    const out = [];
+    for (const { c, seq } of rows) {
+      const play = c.play || null;
+      const text = String(c.text || play?.text || "").trim();
+      if (!text) continue;
+      if (Number(play?.period?.number) > 0) period = Number(play.period.number);
+      const dv = c.time?.displayValue || play?.clock?.displayValue || "";
+      const mn = parseMinute(dv);
+      const sort = mn ? period * 10000 + mn.base * 100 + mn.add : lastSort;
+      lastSort = sort;
+      const kind = playKind(play?.type?.type, text);
+      const side = play ? sideOf(play) : null;
+      // key moments: a play that is also a keyEvent; the half/full-time lines carry no play id, so
+      // they're key when a halftime / end keyEvent stands at the same clock (or, for "Match ends", at all)
+      const key = (play?.id != null && keyIds.has(String(play.id)))
+        || (kind === "half" && (keyClocks.has(`halftime|${dv}`) || keyClocks.has(`end-regular-time|${dv}`) || keyClocks.has(`end-period|${dv}`)))
+        || (kind === "end" && hasEnd);
+      out.push({
+        seq, minute: dv, sort, period, kind, text,
+        teamAbbr: side === "home" ? home.team.abbreviation : side === "away" ? away.team.abbreviation : "",
+        side,
+        players: (play?.participants || []).map((p) => p?.athlete?.displayName).filter(Boolean),
+        key: !!key,
+      });
+    }
+    return out.reverse(); // newest first
+  } catch {
+    return [];
+  }
+}
+
+// carry FotMob's shot (id + xG) onto the matching ESPN shot line: same side, same player, within a
+// minute. Player names go through teams.mjs's fold (accents, punctuation) and must be EQUAL — full
+// name, or the surname as a whole token when no other shooter on that side shares it. Never a
+// substring test: "Lukás Provod" must not pick up a "Provodnik". Each FotMob shot links once.
+// No pitch / no shots → the plays are returned untouched.
+export function linkPlaysToShots(plays, pitch) {
+  const shots = pitch?.shots || [];
+  if (!Array.isArray(plays) || !plays.length || !shots.length) return plays;
+  const toks = (s) => fold(s).split(" ").filter(Boolean);
+  // token order is ignored (ESPN has "Nene Dorgeles" where FotMob has "Dorgeles Nene"), so a full name is its sorted tokens
+  const full = (s) => toks(s).sort().join(" ");
+  const sur = (s) => toks(s).pop() || "";
+  const used = new Set();
+  for (const p of plays) {
+    if (!["goal", "shot", "save"].includes(p.kind) || !p.side || !p.players?.length) continue;
+    const mn = parseMinute(p.minute);
+    if (!mn) continue;
+    const at = mn.base + mn.add, who = p.players[0];
+    const mine = shots.filter((s) => s.side === p.side && !used.has(s.id));
+    // the surname fallback only when exactly one shooter on that side has it
+    const sideShooters = new Map(shots.filter((s) => s.side === p.side).map((s) => [full(s.player), sur(s.player)]));
+    const surnameUnique = [...sideShooters.values()].filter((t) => t === sur(who)).length === 1;
+    const byName = mine.filter((s) => full(s.player) === full(who) || (surnameUnique && sur(s.player) === sur(who)));
+    let best = null, bestD = 2;
+    for (const s of byName) {
+      if (s.min == null) continue;
+      const d = Math.abs(Number(s.min) + Number(s.minAdded || 0) - at);
+      if (d <= 1 && d < bestD) { best = s; bestD = d; }
+    }
+    if (best) { used.add(best.id); p.shotId = best.id; p.xg = Math.round(best.xg * 1000) / 1000; }
+  }
+  return plays;
 }
 
 // quick market-based predicted scoreline for a match, from an odds-API event's consensus
@@ -1703,6 +1857,8 @@ export async function getWidgetState(query) {
     // formations, per-player ratings and the shot map for the pitch card (pre-match too — the
     // confirmed XIs land about an hour out); same cached FotMob page fetch as the xG above
     view.pitch = await fotmobPitch(homeRef, awayRef, ev.date);
+    // a shot line in the play-by-play picks up that shot's FotMob id + xG (the xG chip links to the pitch)
+    linkPlaysToShots(view.plays, view.pitch);
     // pre-match per-player projections (model est., display-only) from recent form — feeds both
     // the projected shots-on-target and predicted-scorer sections in the widget
     if (isPre) {

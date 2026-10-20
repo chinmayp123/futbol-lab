@@ -152,7 +152,7 @@ function parseHash() {
   const codes = comps().map((c) => c.code);
   // a tiered table's tier is a fourth segment (#/league/unl/table/B); the payload decides which exist
   if (p[0] === "league" && codes.includes(p[1])) return { page: "league", code: p[1], sub: SUBS.includes(p[2]) ? p[2] : "overview", tier: p[2] === "table" && /^[A-Z]$/.test(p[3] || "") ? p[3] : null };
-  if (p[0] === "match" && p[1]) return { page: "match", id: p[1] };
+  if (p[0] === "match" && p[1]) return { page: "match", id: p[1], sub: p[2] === "plays" ? "plays" : "match" };
   if (p[0] === "bets") return { page: "bets", sub: p[1] === "record" ? "record" : "card", code: p[1] === "record" && codes.includes(p[2]) ? p[2] : null };
   if (p[0] === "today") return { page: "today", day: DAY_RX.test(p[1] || "") ? p[1] : null };
   // old links: ?c=<code> opened a competition
@@ -162,7 +162,7 @@ function parseHash() {
 }
 function hashOf(r) {
   if (r.page === "league") return `#/league/${r.code}${r.sub && r.sub !== "overview" ? `/${r.sub}` : ""}${r.sub === "table" && r.tier ? `/${r.tier}` : ""}`;
-  if (r.page === "match") return `#/match/${encodeURIComponent(r.id)}`;
+  if (r.page === "match") return `#/match/${encodeURIComponent(r.id)}${r.sub === "plays" ? "/plays" : ""}`;
   if (r.page === "bets") return `#/bets${r.sub === "record" ? `/record${r.code ? `/${r.code}` : ""}` : ""}`;
   return r.day ? `#/today/${r.day}` : "#/today";
 }
@@ -191,7 +191,7 @@ function apply(r) {
   fadeBody(); render();
   ensureData();
 }
-const choose = (id) => go({ page: "match", id: String(id) });
+const choose = (id) => go({ page: "match", id: String(id), sub: "match" });
 
 // ── data: fetched per league when a page needs it, kept ten minutes ──────────────────────────
 const FRESH_MS = 10 * 60e3;
@@ -892,7 +892,12 @@ function renderMatch(m) {
     { text: SRC_LINE, cls: "src" },
   ]);
 
-  const blocks = [];
+  // Match · Plays: the play-by-play is its own tab (a 120–400 line feed would bury the cards)
+  const tabs = tabsRow(["match", "plays"], route.sub === "plays" ? "plays" : "match", { match: "Match", plays: (m.plays || []).length ? `Plays · ${m.plays.length}` : "Plays" }, (s) => go({ page: "match", id: route.id, sub: s }, { replace: true }));
+  tabs.classList.add("mtabs");
+  if (route.sub === "plays") { body.appendChild(tabs); body.appendChild(playsView(m)); return; }
+
+  const blocks = [tabs];
   const late = [];   // expanded + pre-match: shown under the cards (pitch, then the sheet)
   // header extras: pens, kick-by-kick shootout, champions banner, venue (compact)
   const extra = [];
@@ -1083,6 +1088,99 @@ function renderMatch(m) {
 
   if (expanded) flushCards(blocks, late);
   else body.appendChild(frag(blocks));
+  // arrived from a Plays xG chip: bring the pitch (with that shot pinned) into view
+  if (pitchFocus) {
+    pitchFocus = false;
+    const pc = body.querySelector(".pitchcard");
+    if (pc) requestAnimationFrame(() => pc.scrollIntoView({ block: "center", behavior: reduceMotion() ? "auto" : "smooth" }));
+  }
+}
+
+// ── PLAYS: ESPN's play-by-play, newest first, with the key moments as chips on top ──────────
+// Every row is built with textContent — the commentary is third-party text (rule 4).
+const PLAY_BADGE = { goal: "Goal", shot: "Shot", save: "Save", card: "Card", sub: "Sub", foul: "Foul", corner: "Corner", offside: "Offside", var: "VAR", penalty: "Pen", kickoff: "KO", half: "HT", end: "FT", other: "" };
+const KEY_KINDS = new Set(["goal", "card", "sub", "var", "penalty", "half", "end"]);
+// the newest line already drawn for the open match, so only lines that arrive with a live poll slide in
+let playsSeen = { id: null, seq: -1 };
+let pitchFocus = false;
+const reduceMotion = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
+const isRed = (p) => p.kind === "card" && /red card|second yellow/i.test(p.text);
+function playsView(m) {
+  const plays = m.plays || [];
+  const wrap = h("div", { class: "plays" });
+  if (!plays.length) {
+    wrap.appendChild(m.state === "pre"
+      ? emptyState("Play-by-play starts at kickoff", "ESPN's commentary lands here line by line once the game is on.")
+      : emptyState("No play-by-play from ESPN for this match", "The Match tab's timeline and pitch still have the goals, cards and shots."));
+    playsSeen = { id: m.id, seq: -1 };
+    return wrap;
+  }
+  const since = playsSeen.id === m.id ? playsSeen.seq : Infinity;
+  playsSeen = { id: m.id, seq: Math.max(...plays.map((p) => p.seq)) };
+  const sideOf = (p) => (p.teamAbbr && p.teamAbbr === m.home.abbr ? "home" : p.teamAbbr && p.teamAbbr === m.away.abbr ? "away" : "");
+  const rows = new Map(); // seq → row, for the key-moment chips to jump to
+  const hasEnd = plays.some((p) => p.kind === "end");
+
+  // key moments, in match order. "Second Half ends" is dropped when a full-time line follows it.
+  const keys = [...plays].reverse().filter((p) => p.key && KEY_KINDS.has(p.kind) && !(p.kind === "half" && hasEnd && /second half ends/i.test(p.text)));
+  if (keys.length) {
+    const strip = h("div", { class: "keym" });
+    for (const p of keys) {
+      const side = sideOf(p), red = isRed(p);
+      const label = p.kind === "half" ? (/extra/i.test(p.text) ? "ET" : "HT") : p.kind === "card" ? (red ? "Red" : "Yellow") : PLAY_BADGE[p.kind];
+      // compact (phones): surnames only, so twenty chips don't push the feed off the first screen
+      const nm = (s) => (expanded ? s : String(s || "").split(" ").pop());
+      const who = p.kind === "sub" && p.players.length > 1 ? `${nm(p.players[0])} ↑ ${nm(p.players[1])} ↓` : nm(p.players[0] || "");
+      strip.appendChild(h("button", { class: `kchip k-${p.kind}${side ? ` ${side}` : ""}`, title: p.text, onclick: () => {
+        const r = rows.get(p.seq);
+        if (!r) return;
+        r.scrollIntoView({ block: "center", behavior: reduceMotion() ? "auto" : "smooth" });
+        r.classList.remove("flash"); void r.offsetWidth; r.classList.add("flash");
+      } }, [
+        p.minute ? h("span", { class: "kmin", text: p.minute }) : null,
+        h("span", { class: `pbadge k-${p.kind}${red ? " red" : ""}`, text: label }),
+        who ? h("span", { class: "kwho", text: who }) : null,
+        side ? h("span", { class: `kteam ${side}`, text: p.teamAbbr }) : null,
+      ]));
+    }
+    wrap.appendChild(h("section", { class: "card" }, [h("div", { class: "card-h" }, [h("span", { class: "card-t", text: "Key moments" }), h("span", { class: "card-s", text: "goals · cards · subs · tap one to find it" })]), strip]));
+  }
+
+  // the feed: newest first; half-time and full-time as dividers
+  const shotIds = new Set((m.pitch?.shots || []).map((s) => s.id));
+  const feed = h("section", { class: "card feed" }, [h("div", { class: "card-h" }, [h("span", { class: "card-t", text: "Play by play" }), h("span", { class: "card-s", text: `${plays.length} lines · newest first · ESPN${plays.some((p) => p.xg != null) ? " · xG from FotMob" : ""}` })])]);
+  for (const p of plays) {
+    const fresh = p.seq > since ? " new" : "";
+    if (p.kind === "half" || p.kind === "end") {
+      const t = p.kind === "end" ? "Full time" : /extra/i.test(p.text) ? "Extra time" : /second half/i.test(p.text) ? "End of 90" : "Half time";
+      const d = h("div", { class: `pdiv${fresh}` }, [h("span", { class: "pdiv-t", text: t }), h("span", { class: "pdiv-s", text: p.text })]);
+      rows.set(p.seq, d); feed.appendChild(d);
+      continue;
+    }
+    const side = sideOf(p);
+    let chip = null;
+    if (p.shotId != null && p.xg != null) {
+      const xgTxt = `xG ${p.xg.toFixed(2)}`;
+      // the pitch is drawn in the expanded view only; there the chip opens it with this shot pinned
+      if (expanded && shotIds.has(p.shotId)) {
+        chip = h("button", { class: "xgchip", text: `${xgTxt} ›`, title: "Show this shot on the pitch", onclick: () => {
+          pitchPin = `shot-${p.shotId}`;
+          if (pitchLayer === "lineups") pitchLayer = "both";
+          pitchFocus = true;
+          go({ page: "match", id: route.id, sub: "match" }, { replace: true });
+        } });
+      } else chip = h("span", { class: "xgchip", text: xgTxt });
+    }
+    const row = h("div", { class: `prow k-${p.kind}${side ? ` ${side}` : ""}${p.key ? " key" : ""}${fresh}` }, [
+      h("span", { class: "pmin", text: p.minute || "—" }),
+      h("span", { class: `pbadge k-${p.kind}${isRed(p) ? " red" : ""}`, text: PLAY_BADGE[p.kind] || "·" }),
+      h("span", { class: "ptxt", text: p.text }),
+      chip,
+    ]);
+    rows.set(p.seq, row); feed.appendChild(row);
+  }
+  wrap.appendChild(feed);
+  return wrap;
 }
 // ── PITCH: both XIs as headshots on the grass; every number lives in a popover above whatever
 // you hover (a player, a sub, a shot, a corner flag, a goalmouth, a box, the centre spot).
@@ -1250,6 +1348,8 @@ function pitchCard(m) {
   else wrap.appendChild(h("div", { class: "nolu", text: "lineups post about an hour before kickoff · shots and goals still light up once the game is on" }));
   wrap.appendChild(pop);
   applyFocus();
+  // a pin survives the re-render (the 30-second refresh, or a Plays xG chip that set it): reopen its popover
+  if (pitchPin && anchors.has(pitchPin)) showPop(pitchPin, ...anchors.get(pitchPin));
   wrap.addEventListener("click", () => { if (pitchPin) { pitchPin = null; wrap.querySelectorAll(".pinned").forEach((n) => n.classList.remove("pinned")); hidePop(); applyFocus(); } });
   card.appendChild(wrap);
 

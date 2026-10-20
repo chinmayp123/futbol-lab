@@ -9,7 +9,8 @@
   "scripts": {
     "start": "node cli.mjs",
     "widget": "electron widget/main.cjs",
-    "dist": "electron-builder --win"
+    "dist": "electron-builder --win",
+    "test": "node --test test/*.test.mjs"
   },
   "engines": {
     "node": ">=18"
