@@ -153,7 +153,7 @@ function parseHash() {
   // a tiered table's tier is a fourth segment (#/league/unl/table/B); the payload decides which exist
   if (p[0] === "league" && codes.includes(p[1])) return { page: "league", code: p[1], sub: SUBS.includes(p[2]) ? p[2] : "overview", tier: p[2] === "table" && /^[A-Z]$/.test(p[3] || "") ? p[3] : null };
   if (p[0] === "match" && p[1]) return { page: "match", id: p[1], sub: p[2] === "plays" ? "plays" : "match" };
-  if (p[0] === "bets") return { page: "bets", sub: p[1] === "record" ? "record" : "card", code: p[1] === "record" && codes.includes(p[2]) ? p[2] : null };
+  if (p[0] === "bets") { const sub = p[1] === "record" || p[1] === "health" ? p[1] : "card"; return { page: "bets", sub, code: sub !== "card" && codes.includes(p[2]) ? p[2] : null }; }
   if (p[0] === "today") return { page: "today", day: DAY_RX.test(p[1] || "") ? p[1] : null };
   // old links: ?c=<code> opened a competition
   const legacy = new URLSearchParams(location.search).get("c");
@@ -163,7 +163,7 @@ function parseHash() {
 function hashOf(r) {
   if (r.page === "league") return `#/league/${r.code}${r.sub && r.sub !== "overview" ? `/${r.sub}` : ""}${r.sub === "table" && r.tier ? `/${r.tier}` : ""}`;
   if (r.page === "match") return `#/match/${encodeURIComponent(r.id)}${r.sub === "plays" ? "/plays" : ""}`;
-  if (r.page === "bets") return `#/bets${r.sub === "record" ? `/record${r.code ? `/${r.code}` : ""}` : ""}`;
+  if (r.page === "bets") return `#/bets${r.sub === "record" || r.sub === "health" ? `/${r.sub}${r.code ? `/${r.code}` : ""}` : ""}`;
   return r.day ? `#/today/${r.day}` : "#/today";
 }
 let depth = history.state?.d ?? 0;
@@ -211,7 +211,8 @@ function ensureData() {
     if (r.sub === "builder") load(builderBy, r.code, "league", () => window.wc.getParlayMenu(r.code));
   }
   if (r.page === "bets" && r.sub === "card") load(cardBy, "all", "bets", () => window.wc.getParlays());
-  if (r.page === "bets" && r.sub === "record") for (const c of r.code ? [r.code] : comps().map((x) => x.code)) load(recordBy, c, "bets", () => window.wc.getRecord(c));
+  // Health reads the same per-league record document as Record does
+  if (r.page === "bets" && (r.sub === "record" || r.sub === "health")) for (const c of r.code ? [r.code] : comps().map((x) => x.code)) load(recordBy, c, "bets", () => window.wc.getRecord(c));
 }
 
 // ── title bar: Today · Leagues ▾ · Bets (the bottom bar on phones), back, search, freshness ──────
@@ -650,17 +651,18 @@ function renderBets() {
   const { sub, code } = route;
   setHub([
     h("div", { class: "lhead" }, [h("div", { class: "lhead-txt" }, [h("div", { class: "lhead-t", text: "Bets" }), h("div", { class: "lhead-s", text: "every league · paper until closing-line value says otherwise" })])]),
-    tabsRow(["card", "record"], sub, { card: "Tonight's card", record: "Record" }, (s) => go({ page: "bets", sub: s }, { replace: true })),
+    tabsRow(["card", "record", "health"], sub, { card: "Tonight's card", record: "Record", health: "Model health" }, (s) => go({ page: "bets", sub: s, code: s === "card" ? null : code }, { replace: true })),
   ]);
   if (sub === "card") body.appendChild(renderCard(got(cardBy, "all")));
   else {
     body.appendChild(h("div", { class: "chips" }, [null, ...comps()].map((c) => h("button", {
       class: `lchip${c ? ` c-${c.code}` : ""}${(c?.code || null) === code ? " on" : ""}`, text: c ? c.short : "All leagues",
-      onclick: () => go({ page: "bets", sub: "record", code: c?.code || null }, { replace: true }),
+      onclick: () => go({ page: "bets", sub, code: c?.code || null }, { replace: true }),
     }))));
-    body.appendChild(code ? renderRecord(got(recordBy, code)) : renderRecordSummary());
+    if (sub === "health") body.appendChild(code ? renderHealth(got(recordBy, code)) : renderHealthSummary());
+    else body.appendChild(code ? renderRecord(got(recordBy, code)) : renderRecordSummary());
   }
-  subEl.textContent = sub === "record" ? `Bets · record · ${code ? compOf(code).name : "every league"}` : "Bets · tonight's card · every league";
+  subEl.textContent = sub === "card" ? "Bets · tonight's card · every league" : `Bets · ${sub === "health" ? "model health" : "record"} · ${code ? compOf(code).name : "every league"}`;
 }
 
 // tonight's card — the tracked singles from every league, the for-fun longshot, and why
@@ -725,6 +727,108 @@ function renderRecordSummary() {
     ]));
   }
   wrap.appendChild(h("div", { class: "disc", text: "Each league keeps its own log: bets settle and closing lines are captured league by league. Tiles are the model's paper card — bets placed with real money are tallied separately." }));
+  return wrap;
+}
+
+// ── MODEL HEALTH: can these numbers be trusted? ───────────────────────────────────────────────
+// Draws record.health (lib.mjs modelHealth) and computes nothing of its own. The verdict lines come
+// first because they are the answer; everything under them is the evidence, and every figure is
+// shown with its n so a small sample can't pass for a result.
+const HEALTH_TAG = { ok: "OK", warn: "CHECK", bad: "OFF", wait: "TOO FEW" };
+const verdictRow = (v) => h("div", { class: "hv" }, [h("span", { class: `hv-l ${v.level}`, text: HEALTH_TAG[v.level] || v.level }), h("span", { class: "hv-a", text: v.area }), h("span", { class: "hv-t", text: v.text })]);
+const HEALTH_KEY = "OK = holds up on enough data · CHECK = read the caveat · OFF = measurably wrong · TOO FEW = not enough data to say either way";
+function renderHealthSummary() {
+  const wrap = h("div", { class: "rec-sum" });
+  const all = comps().map((c) => [c, got(recordBy, c.code)]);
+  const errs = all.map(([, d]) => d?.error).filter(Boolean);
+  if (errs.length === all.length && new Set(errs).size === 1) { wrap.appendChild(h("div", { class: "center", text: `Couldn’t load: ${errs[0]}` })); return wrap; }
+  for (const [c, d] of all) {
+    const hl = d?.health;
+    const kids = !d ? [spinner("Reading the record…")] : d.error ? [h("div", { class: "center", text: `Couldn’t load: ${d.error}` })]
+      : !hl ? [h("div", { class: "hint", text: "Not published yet — it arrives with the publisher's next record pass." })]
+      : hl.verdicts.map(verdictRow);
+    wrap.appendChild(h("section", { class: `card rec-lg c-${c.code}` }, [
+      h("div", { class: "card-h" }, [
+        h("span", { class: "rec-lg-t" }, [h("span", { class: "lbadge", text: c.short }), h("span", { class: "card-t", text: c.name })]),
+        moreLink("The evidence", () => go({ page: "bets", sub: "health", code: c.code }, { replace: true })),
+      ]),
+      ...kids,
+    ]));
+  }
+  wrap.appendChild(h("div", { class: "disc", text: HEALTH_KEY }));
+  return wrap;
+}
+function renderHealth(data) {
+  const wrap = h("div", { class: "record health" });
+  if (!data) { wrap.appendChild(spinner("Reading the record…")); return wrap; }
+  if (data.error) { wrap.appendChild(h("div", { class: "center", text: `Couldn’t load: ${data.error}` })); return wrap; }
+  const hl = data.health;
+  if (!hl) { wrap.appendChild(h("div", { class: "center", text: "Model health isn't published yet — it arrives with the publisher's next record pass." })); return wrap; }
+  const pct = (p) => (p == null ? "—" : `${Math.round(p * 100)}%`);
+  const b3 = (v) => (v == null ? "—" : v.toFixed(3));
+  const tile = (v, k, c = "") => h("div", { class: "stat" }, [h("div", { class: `sv ${c}`, text: v }), h("div", { class: "sk", text: k })]);
+  const card = (title, sub, kids) => h("section", { class: "card" }, [h("div", { class: "card-h" }, [h("span", { class: "card-t", text: title }), sub ? h("span", { class: "card-s", text: sub }) : null]), ...kids]);
+  const kv = (a, b, cls = "est") => h("div", { class: "gk" }, [h("span", { text: a }), h("span", { class: cls, text: b })]);
+  const r = hl.results, cd = hl.card, cl = cd.closes, vm = r.vsMarket;
+  wrap.appendChild(h("div", { class: "today-head" }, [
+    h("div", {}, [h("div", { class: "eyebrow", text: "Model health · can these numbers be trusted?" }), h("div", { class: "vh" }, [txt("Health "), h("span", { class: "sub", text: `${r.n} graded calls · ${cd.settled} settled paper bets` })])]),
+    h("div", {}, [h("div", { class: "picks-sub", text: "every figure carries its sample size" }), h("div", { class: "picks-sub", text: "an empty or unproven answer is a real answer" })]),
+  ]));
+  wrap.appendChild(card("Verdict", "what the record supports today", [...hl.verdicts.map(verdictRow), h("div", { class: "hint hv-key", text: HEALTH_KEY })]));
+  wrap.appendChild(h("div", { class: "stat-grid" }, [
+    tile(r.n ? pct(r.resultRate) : "—", r.n ? `Result right · ±${Math.round((r.resultHalf || 0) * 100)} pts (${r.n})` : "Result right"),
+    tile(b3(r.brier), "Brier · 1X2"),
+    tile(b3(r.baseBrier), "Brier · base rates only", "muted"),
+    // only calls with the model's own inputs: a slate call matches the line by construction
+    vm && vm.ownN ? tile(`${vm.ownDiff > 0 ? "+" : "−"}${Math.abs(vm.ownDiff).toFixed(3)}`, `Model − market Brier · own inputs (${vm.ownN})`, vm.ownN >= hl.minN && vm.ownHalf != null && Math.abs(vm.ownDiff) > vm.ownHalf ? (vm.ownDiff < 0 ? "up" : "neg") : "") : tile("n=0", "Model v market · unmeasured", "muted"),
+    tile(`${cd.wins}/${cd.settled}`, "Paper bets won"),
+    tile(`${cl.counted}/${cl.wanted}`, "Legs with a real close", cl.wanted && !cl.counted ? "muted" : ""),
+  ]));
+
+  const cols = h("div", { class: "two" }), left = h("div", { class: "col" }), right = h("div", { class: "col" });
+  // said → happened. Red only when the gap is wider than luck allows at that n; small buckets stay grey.
+  const calRow = (b) => {
+    const off = Math.abs(b.got - b.said) > b.slack, enough = b.n >= hl.minN;
+    return kv(`${b.label} · n=${b.n}`, `said ${pct(b.said)} → happened ${pct(b.got)}${!enough ? " · too few" : off ? " · off" : ""}`, !enough ? "est" : off ? "est neg" : "est up");
+  };
+  if (hl.calibration.x12.length) left.appendChild(card("Result %s", "home, draw and away, every graded call", [
+    ...hl.calibration.x12.map(calRow),
+    h("div", { class: "hint", text: "Of all the outcomes the model put in a band, how many happened. \"Off\" means the gap is wider than chance explains at that sample size." }),
+  ]));
+  if (r.byBasis.length || r.byVersion.length > 1) left.appendChild(card("Where the calls come from", "result right · Brier", [
+    ...r.byBasis.map((x) => kv(`${x.basis} · n=${x.n}`, `${pct(x.resultRate)} · ${b3(x.brier)}`)),
+    ...(r.byVersion.length > 1 || r.byVersion.some((x) => x.v > 1) ? r.byVersion.map((x) => kv(`${x.v === 1 ? "old favourite maths (to Dec 2026)" : "current favourite maths"} · n=${x.n}`, `${pct(x.resultRate)} · ${b3(x.brier)}`)) : []),
+    r.outcomes ? kv("What happened", `home ${pct(r.outcomes.home)} · draw ${pct(r.outcomes.draw)} · away ${pct(r.outcomes.away)}`) : null,
+    vm ? kv(`Against the line it was made on · n=${vm.n}`, `model ${b3(vm.model)} · market ${b3(vm.market)}`) : kv("Against the line it was made on", `unmeasured · ${r.noLine} calls kept no line`),
+    vm ? kv(`…calls with the model's own inputs · n=${vm.ownN}`, vm.ownN ? `${vm.ownDiff > 0 ? "+" : "−"}${Math.abs(vm.ownDiff).toFixed(3)} ±${(vm.ownHalf ?? 0).toFixed(3)}` : "none yet") : null,
+    h("div", { class: "hint", text: "A slate call is the bookmaker's line pushed through the goal model, so it tracks the market by construction. Only calls with the model's own inputs can show skill — a negative difference means the model beat the line." }),
+  ]));
+  const totals = [["Over 2.5 goals", hl.calibration.over25], ["Both teams to score", hl.calibration.btts]].filter(([, b]) => b.length);
+  if (totals.length) left.appendChild(card("Totals calibration", "the markets the card bets most", totals.flatMap(([name, bs]) => [h("div", { class: "card-h sub-h" }, [h("span", { class: "card-t", text: name })]), ...bs.map(calRow)])));
+
+  for (const s of hl.scorers) right.appendChild(card(s.current ? "Scorer %s" : "Scorer %s · old scale", `${s.n} players · ${s.games} games · display-only`, [
+    kv("Projected to score", s.expected.toFixed(0)),
+    kv("Actually scored", String(s.actual), Math.abs(s.actual / s.expected - 1) > 0.25 ? "est neg" : "est up"),
+    s.realScorers ? kv("Real scorers the lists never named", `${Math.max(0, s.realScorers - s.actual)} of ${s.realScorers}`) : null,
+    kv("Brier", `${b3(s.brier)} · same % for everyone: ${b3(s.baseBrier)}`, s.brier < s.baseBrier ? "est up" : "est neg"),
+    ...s.buckets.map(calRow),
+    h("div", { class: "hint", text: s.current ? "Shrunk toward a squad average since December 2026, because three games of xG say little about the fourth." : "Kept for the record: these were frozen before the fix and are never re-scored." }),
+  ]));
+  if (!hl.scorers.some((s) => s.current)) right.appendChild(card("Scorer %s", "new scale", [h("div", { class: "hint", text: "No game graded on the new scale yet." })]));
+  right.appendChild(card("The paper card", `${cd.days} days logged`, [
+    kv("Days with no bet", `${cd.emptyDays} of ${cd.days}`),
+    cd.seen?.gameDays ? kv(`Games the card saw · since ${cd.seen.since}`, `${cd.seen.upcoming} of ${cd.seen.scheduled} before kickoff · ${cd.seen.priced} priced`, cd.seen.upcoming / cd.seen.scheduled < 0.7 ? "est neg" : "est") : kv("Games the card saw", "not counted before December 2026"),
+    cd.seen?.gameDays ? kv("Matchdays built too late", `${cd.seen.blindDays} of ${cd.seen.gameDays}`, cd.seen.blindDays ? "est neg" : "est up") : null,
+    kv("Bets settled", `${cd.wins} won of ${cd.settled}${cd.winRange ? ` · true rate ${pct(cd.winRange[0])}–${pct(cd.winRange[1])}` : ""}`),
+    kv("Paper profit", `${cd.profit >= 0 ? "+" : "−"}$${Math.abs(cd.profit).toFixed(2)} on $${cd.staked.toFixed(0)}`),
+    cd.legs ? kv("Unders and BTTS No", `${cd.lowScoring} of ${cd.legs} picks`, cd.legs >= 8 && cd.lowScoring / cd.legs > 0.7 ? "est neg" : "est") : null,
+    cd.avgEdge != null ? kv("Claimed edge", `avg ${(cd.avgEdge * 100).toFixed(1)} pts · max ${(cd.maxEdge * 100).toFixed(1)}`) : null,
+    kv("Closing prices", `${cl.counted} usable of ${cl.wanted} legs${cl.discarded ? ` · ${cl.discarded} discarded` : ""}`, cl.wanted && !cl.counted ? "est neg" : "est"),
+    cl.counted ? kv("Closing-line value", `${cl.avgPts >= 0 ? "+" : "−"}${Math.abs(cl.avgPts * 100).toFixed(1)} pts${cl.half != null ? ` ±${(cl.half * 100).toFixed(1)}` : ""} · ${cl.beat} of ${cl.counted} beat the close`, cl.avgPts > 0 ? "est up" : "est neg") : null,
+    h("div", { class: "hint", text: "A close only counts when it was read at least 15 minutes after the bet was priced and before kickoff. Discarded closes were written by the same run that priced the bet." }),
+  ]));
+  cols.appendChild(left); cols.appendChild(right); wrap.appendChild(cols);
+  wrap.appendChild(h("div", { class: "disc", text: "What would change the verdict: the model beating its own line on 30+ calls with its own inputs, positive closing-line value over 30+ legs, and 100+ settled bets. Until then the card stays paper." }));
   return wrap;
 }
 
@@ -1992,7 +2096,7 @@ function renderBuilder(data, code) {
   // Draw-no-bet / handicap / team totals) and its edges can differ from the card's — say so
   rail.appendChild(h("div", { class: "rail-src", text: `${data.date}${data.preview ? " (tomorrow)" : ""} · ${data.source === "live"
     ? "priced just now · FanDuel + Action Network only, no line-shop · xG FotMob"
-    : "priced with the 10:00 card · FanDuel · OddsPapi · xG FotMob"}` }));
+    : "priced with the day's card · FanDuel · OddsPapi · xG FotMob"}` }));
   wrap.appendChild(rail);
   return wrap;
 }
@@ -2105,6 +2209,7 @@ function renderRecord(data) {
       const kids = [tile(pct(sp.topRate), `Top scorer scored (${sp.topN})`, sp.topRate >= 0.4 ? "up" : ""), tile(`${sp.actual} / ${sp.expected.toFixed(1)}`, `Scored vs projected (${sp.n} players)`), tile(sp.brier.toFixed(3), "Brier · scorers", sp.brier < 0.2 ? "up" : "")];
       for (const [label, b] of sp.buckets) kids.push(tile(`${pct(b.actual)} ⁄ ${pct(b.projected)}`, `${label} · scored ⁄ projected (${b.n})`, Math.abs(b.actual - b.projected) < 0.1 ? "up" : ""));
       wrap.appendChild(h("div", { class: `stat-grid c${Math.min(6, kids.length)}` }, kids));
+      if (sp.current === false) wrap.appendChild(h("div", { class: "hint", text: "These are the scorer %s from before the December 2026 fix — nothing has been graded on the new scale yet. See Model health." }));
       wrap.appendChild(h("div", { class: "hint", text: "Scorer projections are display-only. \"Scored ⁄ projected\" compares how often players in a band actually scored with what the model claimed — matching numbers mean the %s are honest, not that they beat the book." }));
     }
     const hdr = h("div", { class: "ptr h pred" }, ["Game", "Predicted", "Actual", "Winner", "Over 2.5", "BTTS", "Top scorers", "Basis"].map((t) => h("span", { text: t })));
@@ -2141,7 +2246,8 @@ function renderRecord(data) {
 function historyTicket(p) {
   const result = p.settled ? p.result : "pending";
   const pl = result === "win" ? p.payout - p.stake : result === "loss" ? -p.stake : 0;
-  const clvLegs = p.legs.filter((l) => l.closeMl != null && l.ml != null);
+  // a close only counts when it's a later look than the bet's own price (betlog.mjs closeCounts)
+  const clvLegs = p.legs.filter((l) => l.closeMl != null && l.ml != null && p.pricedAt != null && l.closeAt != null && Date.parse(l.closeAt) - p.pricedAt >= 15 * 60e3);
   let clvTxt = "—", clvCls = "";
   if (clvLegs.length) {
     const beat = clvLegs.filter((l) => amProb(l.ml) < amProb(l.closeMl)).length;

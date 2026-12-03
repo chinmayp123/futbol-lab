@@ -280,7 +280,7 @@ window.wc = {
     // "pre" — that row can be hours old, which is how the builder ended up offering pre-match prices
     // on games that had already started
     const stillToPlay = (id) => rows().some((m) => String(m.id) === String(id) && m.state === "pre" && Date.parse(m.date) > Date.now());
-    const pub = await publicView(code, "menu", "the builder is published with the 10:00 card");
+    const pub = await publicView(code, "menu", "the builder is published with the day's card");
     const live = (pub?.games || []).filter((g) => stillToPlay(g.id));
     if (live.length) return { ...pub, games: live, source: "published" };
     // building a board takes ~12 s, and a cold function can time out on the first ask; the second

@@ -242,6 +242,23 @@ export async function fotmobTeamRates(team, lookback = 3) {
 // that opponent's defence has been vs a tournament average — so the projection is matchup-aware,
 // like the corner/shots/saves projections, instead of raw form. team/opponent are { name, abbr }.
 // DISPLAY-ONLY: there's no free way to de-vig player props into a fair line, so it informs the eye.
+//
+// The scoring % is SHRUNK, and has to be. Three games of xG is mostly noise, and taking the top six
+// of a noisy list picks out whoever just had a lucky week — a centre-back who got on the end of two
+// corners outranked the club's striker. Nor does the raw rate know whether the player will start.
+// Graded over 3,733 frozen projections (Sep–Nov 2026, four competitions; 18 games whose scorer
+// feed came back empty are left out) the raw number claimed 744 scorers and 450 scored; players
+// given 50%+ scored 27% of the time. Fitting what happened against what was claimed gives
+// rate = 0.055 + 0.31 × raw, i.e. three real games carry the weight of 3 in 10:
+// SCORER_SHRINK_GAMES phantom games at SCORER_PRIOR_XG a game. Each league held out in turn gives
+// much the same fit (slope 0.27–0.34), and the constants land each league's scorer count within
+// about a fifth (Champions League 88 projected v 113, Nations League 156 v 137).
+// What this buys is an honest SCALE, not skill: after it the Brier is 0.103 against 0.106 for giving
+// every listed player the same 12%. The ranking barely beats no ranking — which is why it stays
+// display-only. Bump SCORER_SCALE if this maths changes: lib.mjs stamps it on every frozen list so
+// the scorecard never pools two regimes.
+export const SCORER_SCALE = 2;
+const SCORER_PRIOR_XG = 0.08, SCORER_SHRINK_GAMES = 7;
 export async function fotmobPlayerSOT(team, opponent = null, lookback = 3) {
   try {
     const played = await recentMatches(team, lookback);
@@ -277,8 +294,12 @@ export async function fotmobPlayerSOT(team, opponent = null, lookback = 3) {
     const players = [...agg.values()]
       .map((r) => {
         const xgPg = (r.xg / mp) * xgFactor;
-        // anytime-score probability from (opponent-adjusted) xG/game (Poisson: P(>=1 goal) = 1 - e^-xg)
-        return { name: r.name, projSOT: (r.sot / mp) * sotFactor, shotsPg: r.shots / mp, xgPg, scoreProb: 1 - Math.exp(-xgPg), games: mp, adjusted };
+        // the rate the % is built on: the sample's xG a game pulled toward the prior (see above).
+        // xgPg stays the raw form figure — it is what the player actually produced, and the list
+        // is still ordered by it.
+        const xgShrunk = (xgPg * mp + SCORER_PRIOR_XG * SCORER_SHRINK_GAMES) / (mp + SCORER_SHRINK_GAMES);
+        // anytime-score probability (Poisson: P(>=1 goal) = 1 - e^-rate)
+        return { name: r.name, projSOT: (r.sot / mp) * sotFactor, shotsPg: r.shots / mp, xgPg, xgShrunk, scoreProb: 1 - Math.exp(-xgShrunk), games: mp, adjusted };
       })
       .filter((p) => p.projSOT > 0 || p.xgPg > 0)
       .sort((a, b) => b.xgPg - a.xgPg)

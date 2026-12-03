@@ -422,7 +422,11 @@ export async function generateDailyParlays(stake = 10, events = null) {
     const c = ev.competitions[0], ab = (side) => c.competitors.find((t) => t.homeAway === side)?.team.abbreviation;
     notes.push({ game: `${ab("home")} v ${ab("away")}`, ok: false, text: "not priced: no FanDuel 1X2 on Action Network's board to judge the model against (or no model call) — not bet" });
   }
-  return { date: events ? bettingDay(events?.[0]?.date || Date.now()) : slate, stake, singles, longshot, notes };
+  // counts: how much of the day the card actually got to look at. `singles` holds only the games
+  // that produced a bet, so without this a day the guards turned down, a day with no fixtures and a
+  // day built after every kickoff all log the same empty card. Read by betlog.recordDay.
+  const counts = { scheduled: pool.length, upcoming: upcoming.length, priced: games.length };
+  return { date: events ? bettingDay(events?.[0]?.date || Date.now()) : slate, stake, singles, longshot, notes, counts };
 }
 
 // EVENING PREVIEW: which betting day the builder should price. Today's, while today still has a

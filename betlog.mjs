@@ -20,13 +20,20 @@ function write(data) { storeSet("log", data); }
 export function recordDay(out) {
   const data = read();
   const parlays = [];
-  for (const g of out.singles || []) if (g.bet) parlays.push({ type: "single", game: g.game, ...g.bet, settled: false, result: null });
+  // pricedAt: when these prices were read. CLV needs it — see closeCounts() below.
+  const pricedAt = Date.now();
+  for (const g of out.singles || []) if (g.bet) parlays.push({ type: "single", game: g.game, ...g.bet, pricedAt, settled: false, result: null });
   // recordDay only owns the auto SINGLES — keep any user-tracked builder parlays already logged for
   // this date so re-running the morning routine doesn't wipe a parlay the user built in the widget.
   const prior = (data.days || []).find((d) => d.date === out.date);
   const keptBuilders = (prior?.parlays || []).filter((p) => p.type === "builder");
   data.days = (data.days || []).filter((d) => d.date !== out.date);
-  data.days.push({ date: out.date, stake: out.stake, parlays: [...parlays, ...keptBuilders] });
+  // builtAt + slate: when the card was built and how much of the day it got to look at — games
+  // scheduled, games still to kick off, games it could price (parlays.mjs counts). A day with no
+  // bets used to look the same whether the guards turned every game down or the card was built
+  // after they had all kicked off — and for its first twelve weeks on the website it was mostly the
+  // second (169 of 240 games had already started). The health view counts from these.
+  data.days.push({ date: out.date, stake: out.stake, builtAt: pricedAt, slate: out.counts || null, parlays: [...parlays, ...keptBuilders] });
   data.days.sort((a, b) => a.date.localeCompare(b.date));
   write(data);
   return data;
@@ -69,7 +76,7 @@ export function trackParlay({ legs, stake = 10, date, real = false } = {}) {
   day.parlays.push({
     type: "builder", _sig: sig, real: !!real, game: games.length > 1 ? `${games.length} games` : games[0],
     legs: plLegs, dec, americanOdds: decToAmerican(dec), modelProb, stake, payout, ev, kelly,
-    settled: false, result: null,
+    pricedAt: Date.now(), settled: false, result: null,
   });
   write(data);
   return { ok: true, date, real: !!real, legs: plLegs.length, dec, americanOdds: decToAmerican(dec), modelProb, payout, ev };
@@ -345,11 +352,26 @@ export function edgeTrust() {
 // just before kickoff. Consistently beating the close = real edge, even through a losing run;
 // consistently failing to = no hot streak should be trusted. Best-effort: the widget's poll loop
 // calls this (throttled here), and for any pending leg whose game kicks off inside the window we
-// snapshot the current FanDuel price for that market ONCE (closeMl) and never overwrite it.
+// snapshot the current price for that market (closeMl).
 // Corners/Scorer legs are skipped (no reliable free close source) — they just carry no CLV.
+//
+// Three rules, each learned from the first twelve weeks on the website, when all seven closes the
+// log held were worthless (six equal to the bet price to the cent, average CLV 0.00):
+//   · nothing after kickoff. The window used to run 30 minutes into the game, where the "close" is
+//     an in-play price.
+//   · a close has to be a LATER look than the bet. Every one of those seven was written by the same
+//     publisher run that had priced the bet a minute earlier (the card was built late, inside the
+//     window). A leg priced under CLV_MIN_GAP ago is skipped, and closeCounts() refuses to count
+//     any close that isn't at least that much later than its bet.
+//   · the last look before kickoff wins. A snapshot from 45 minutes out is replaced by one taken
+//     inside the final CLV_FINAL — the closing line is the one at kickoff, not the first one seen.
 const CLV_EVERY_MS = 4 * 60 * 1000;         // at most one capture pass per ~poll window
-const CLV_BEFORE = 45 * 60 * 1000;          // start snapshotting 45 min before kickoff
-const CLV_AFTER = 30 * 60 * 1000;           // keep trying briefly after (late line reads)
+export const CLV_BEFORE = 45 * 60 * 1000;   // start snapshotting 45 min before kickoff
+export const CLV_FINAL = 20 * 60 * 1000;    // a snapshot inside this is final; an earlier one may be replaced
+export const CLV_MIN_GAP = 15 * 60 * 1000;  // a close must be at least this much later than the bet's own price
+// does this leg's stored close say anything? (the parlay carries pricedAt; legs logged before
+// December 2026 have none and can't be vouched for — they are left out, not guessed at)
+export const closeCounts = (p, l) => l.closeMl != null && l.ml != null && p.pricedAt != null && l.closeAt != null && Date.parse(l.closeAt) - p.pricedAt >= CLV_MIN_GAP;
 let _clvLastRun = 0;
 const _clvGame = new Map(); // event id -> { date, homeRef, awayRef } | null
 export async function captureClosing() {
@@ -357,17 +379,18 @@ export async function captureClosing() {
   if (now - _clvLastRun < CLV_EVERY_MS) return { skipped: true };
   _clvLastRun = now;
   const data = read();
-  const byGame = new Map(); // event id -> pending legs still missing a close
+  const byGame = new Map(); // event id -> pending legs (which of them still want a close is decided once kickoff is known)
   for (const day of data.days || []) for (const p of day.parlays || []) {
     if (p.settled) continue;
+    if (p.pricedAt != null && now - p.pricedAt < CLV_MIN_GAP) continue; // priced moments ago: that isn't a close
     for (const l of p.legs || []) {
-      if (l.closeMl != null || l.id == null) continue;
+      if (l.id == null) continue;
       (byGame.get(l.id) || byGame.set(l.id, []).get(l.id)).push(l);
     }
   }
   if (!byGame.size) return { captured: 0 };
   let captured = 0;
-  for (const [id, legs] of byGame) {
+  for (const [id, all] of byGame) {
     let meta = _clvGame.get(id);
     if (meta === undefined) {
       try {
@@ -383,7 +406,10 @@ export async function captureClosing() {
       } catch { meta = null; }
       _clvGame.set(id, meta);
     }
-    if (!meta || now < meta.date - CLV_BEFORE || now > meta.date + CLV_AFTER) continue;
+    if (!meta || now < meta.date - CLV_BEFORE || now >= meta.date) continue;
+    // still wanted: no close yet, or only an early one that a look this near kickoff should replace
+    const legs = all.filter((l) => l.closeMl == null || (l.closeAt != null && Date.parse(l.closeAt) < meta.date - CLV_FINAL && now >= meta.date - CLV_FINAL));
+    if (!legs.length) continue;
     const wantBTTS = legs.some((l) => l.market === "BTTS");
     const wantSides = legs.some((l) => l.market === "DNB" || l.market === "TeamTotal" || l.market === "Spread");
     // BTTS/DNB/TeamTotal/Spread closes from the SAME chain the bets were priced on (OddsPapi
@@ -464,7 +490,7 @@ function computeStats(days, keep = () => true) {
   const clvSeen = new Set();
   let clvSum = 0, clvBeat = 0, clvN = 0;
   for (const d of days) for (const p of pool(d)) for (const l of p.legs || []) {
-    if (l.closeMl == null || l.ml == null) continue;
+    if (!closeCounts(p, l)) continue;
     const k = `${d.date}|${l.game}|${l.market}|${l.pick}`;
     if (clvSeen.has(k)) continue;
     clvSeen.add(k);

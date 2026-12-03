@@ -4,7 +4,7 @@
 // Everything here returns plain data — no terminal ANSI, no DOM — so any front end can use it.
 
 import { get as storeGet, set as storeSet } from "./store.mjs";
-import { fotmobXG, fotmobTeamRates, fetchFotmobFixtures, fotmobPlayerSOT, fotmobMatchday, fotmobPitch, fotmobRecentForm, recentMatches } from "./fotmob.mjs";
+import { fotmobXG, fotmobTeamRates, fetchFotmobFixtures, fotmobPlayerSOT, fotmobMatchday, fotmobPitch, fotmobRecentForm, recentMatches, SCORER_SCALE } from "./fotmob.mjs";
 import { eloRating } from "./eloratings.mjs";
 import { actionPublicBetting } from "./actionnetwork.mjs";
 import { fanduelProps } from "./fanduel.mjs";
@@ -1107,6 +1107,32 @@ export function linkPlaysToShots(plays, pitch) {
   return plays;
 }
 
+// goal rates whose own 1X2 puts the same gap between home and away as the market does, at the
+// market's total. Bisection — the gap rises with supremacy.
+//
+// Why not the old one-liner (supremacy = 2.2 × (pH − pA))? That is a straight line through a curve,
+// and it flattens favourites: a market 70 points apart (about 80% v 10%) came back out of the
+// Poisson as 73% v 8%. Over the first 361 graded calls the sides the scorecard put at 60–70% won
+// 77% of the time and its 10–20% outcomes came in 9% — the model was scoring WORSE than the line it
+// was copying. Re-run on those same games this mapping takes the 1X2 Brier from 0.548 to 0.544
+// (−0.004 ± 0.004: a known distortion removed, not yet a significant gain; the Premier League alone
+// got slightly worse). scorePrediction keeps its own 2.2 for now — that one is the pick path, and
+// changing it changes the card.
+function ratesForMarket(pH, pA, total) {
+  const split = (sup) => [Math.max(0.05, (total + sup) / 2), Math.max(0.05, (total - sup) / 2)];
+  const gap = pH - pA;
+  let lo = -total, hi = total;
+  for (let i = 0; i < 40; i++) {
+    const mid = (lo + hi) / 2, [h, a] = split(mid), [wH, , wA] = outcomeProbs(h, a, 0, 0);
+    if (wH - wA < gap) lo = mid; else hi = mid;
+  }
+  return split((lo + hi) / 2);
+}
+// the de-vigged line a call was made against, kept next to the call so the scorecard can score the
+// market on the same games. Without it "is the model better than the bookmaker?" has no answer —
+// which is exactly where the first 361 calls left it. null unless all three prices were there.
+const marketLine = (pH, pD, pA) => (pH > 0 && pD > 0 && pA > 0 ? { pH, pD, pA } : null);
+
 // quick market-based predicted scoreline for a match, from an odds-API event's consensus
 // h2h + totals lines. Cheap enough to run for every row in the picker. null if no odds.
 function marketPrediction(oddsEv, homeName) {
@@ -1137,10 +1163,9 @@ function marketPrediction(oddsEv, homeName) {
   let pH = avg(homeP), pD = avg(drawP), pA = avg(awayP);
   if (teamsMatch(oddsEv.away_team, homeName)) { const t = pH; pH = pA; pA = t; } // map to ESPN home/away
   const total = totalLine != null ? Number(totalLine) : 2.7;
-  const sup = 2.2 * (pH - pA);
-  const lamH = Math.max(0.05, (total + sup) / 2), lamA = Math.max(0.05, (total - sup) / 2);
+  const [lamH, lamA] = ratesForMarket(pH, pA, total);
   const [wH, wD, wA] = outcomeProbs(lamH, lamA, 0, 0);
-  return { ph: Math.round(lamH), pa: Math.round(lamA), wH, wD, wA };
+  return { ph: Math.round(lamH), pa: Math.round(lamA), wH, wD, wA, mkt: marketLine(pH, pD, pA) };
 }
 
 // market-based predicted scoreline from ESPN's inline scoreboard odds (already on the row, so
@@ -1156,10 +1181,9 @@ function espnMarketPrediction(ev) {
   const s = pH0 + (pD0 || 0) + pA0 || 1;
   const pH = pH0 / s, pA = pA0 / s;
   const total = Number(o.overUnder) || 2.7;
-  const sup = 2.2 * (pH - pA);
-  const lamH = Math.max(0.05, (total + sup) / 2), lamA = Math.max(0.05, (total - sup) / 2);
+  const [lamH, lamA] = ratesForMarket(pH, pA, total);
   const [wH, wD, wA] = outcomeProbs(lamH, lamA, 0, 0);
-  return { ph: Math.round(lamH), pa: Math.round(lamA), wH, wD, wA };
+  return { ph: Math.round(lamH), pa: Math.round(lamA), wH, wD, wA, mkt: marketLine(pH, (pD0 || 0) / s, pA) };
 }
 
 // today's matches (today + N days) as lightweight rows for a picker
@@ -1287,12 +1311,16 @@ function savePredStore(store) { try { storeSet("predictions", store); } catch { 
 // widget near the game; the website's publisher sees every fixture the moment it enters the pool,
 // weeks out, and would lock a call made before lines, form or team news existed.
 const FREEZE_HORIZON_H = 48;
+const PRED_VERSION = 2;
 export function freezePrediction(ev, pred, scorers = null) {
   if (!pred || !ev) return;
   if (Date.parse(ev.date) - Date.now() > FREEZE_HORIZON_H * 3600e3) return;
   const store = loadPredStore();
   const prior = store[ev.id];
-  const packScorers = (pp) => pp ? { home: (pp.home || []).filter((p) => p.scoreProb > 0).slice(0, 6).map((p) => ({ name: p.name, p: p.scoreProb })), away: (pp.away || []).filter((p) => p.scoreProb > 0).slice(0, 6).map((p) => ({ name: p.name, p: p.scoreProb })) } : null;
+  // v: SCORER_SCALE marks which scorer maths produced these %s (fotmob.mjs: 2 = shrunk toward a squad
+  // prior). The scorecard never pools the two — v1 claimed 796 scorers and got 450.
+  const side = (list) => (list || []).filter((p) => p.scoreProb > 0).slice(0, 6).map((p) => ({ name: p.name, p: p.scoreProb }));
+  const packScorers = (pp) => pp ? { v: SCORER_SCALE, home: side(pp.home), away: side(pp.away) } : null;
   if (prior) {
     // the slate's market call has no totals; the fuller match-view call may fill ONLY those in
     // (the 1X2 and scoreline stay as first frozen)
@@ -1310,6 +1338,12 @@ export function freezePrediction(ev, pred, scorers = null) {
     game: `${home.team.abbreviation} v ${away.team.abbreviation}`, date: ev.date,
     homeAbbr: home.team.abbreviation, awayAbbr: away.team.abbreviation, homeLogo: home.team.logo || null, awayLogo: away.team.logo || null,
     pred: { ph: pred.ph, pa: pred.pa, wH: pred.wH, wD: pred.wD, wA: pred.wA, pOver25: pred.pOver25 ?? null, pBTTS: pred.pBTTS ?? null, basis: pred.basis || "market" },
+    // the market's own line at the moment of this freeze. Written here and ONLY here: a call that was
+    // frozen without one never gets one filled in later, because a later line isn't the line the
+    // call was made against (and after full time it would be a backfill).
+    mkt: pred.mkt || null,
+    // which 1X2 maths made the call: 2 = ratesForMarket (December 2026), absent = the 2.2 straight line
+    v: PRED_VERSION,
     scorers: packScorers(scorers),
     frozenAt: Date.now(), actual: null, graded: false,
   };
@@ -1324,7 +1358,8 @@ export async function gradePredictions(events) {
   const lastTok = (s) => nrm((s || "").split(/\s+/).filter(Boolean).pop());
   for (const ev of events || []) {
     const e = store[ev.id];
-    if (!e || e.graded) continue;
+    // a graded call is done — unless its scorers are still waiting on FotMob (see below)
+    if (!e || (e.graded && !e.scorersPending)) continue;
     const comp = ev.competitions[0];
     if (comp.status.type.state !== "post") continue;
     const home = comp.competitors.find((t) => t.homeAway === "home"), away = comp.competitors.find((t) => t.homeAway === "away");
@@ -1334,12 +1369,46 @@ export async function gradePredictions(events) {
       try {
         const xg = await fotmobXG({ name: home.team.displayName, abbr: home.team.abbreviation }, { name: away.team.displayName, abbr: away.team.abbreviation }, ev.date);
         const scored = (xg?.players || []).filter((p) => p.goals > 0);
+        // Goals on the board and nobody named means FotMob's shot map isn't there (yet): fotmobXG
+        // returns null rather than throwing. This used to fall straight through and mark every
+        // listed player "didn't score" for good — 18 of the first 337 graded games. Hold the
+        // scorer grades and look again on later passes, for a day and a half; after that they
+        // stay blank, and blank is left out of every scorer number.
+        if (e.actual.h + e.actual.a > 0 && !scored.length) {
+          const waiting = Date.now() - Date.parse(e.date) < 36 * 3600e3;
+          if (e.scorersPending !== waiting || !e.graded) { e.scorersPending = waiting; e.graded = true; changed = true; }
+          continue;
+        }
+        delete e.scorersPending;
         const hit = (name, side) => scored.some((q) => q.side === side && (nrm(q.name) === nrm(name) || nrm(q.name).includes(lastTok(name))));
         for (const side of ["home", "away"]) for (const p of e.scorers[side] || []) p.scored = hit(p.name, side);
         e.scorers.actual = { home: scored.filter((q) => q.side === "home").map((q) => q.name), away: scored.filter((q) => q.side === "away").map((q) => q.name) };
       } catch { /* leave the scorer grades for the next pass */ }
     }
     e.graded = true; changed = true;
+  }
+  // a call whose game has left the fixture pool can never be graded by the loop above. Seven LaLiga
+  // calls from mid-September sat ungraded for eleven weeks that way: the publisher ran a few times a
+  // day instead of every five minutes, and by the time it looked the games had aged out of the
+  // pool's look-back. Ask ESPN for those directly — a few per pass, oldest first, score only (their
+  // scorer grades stay blank rather than hit FotMob for a months-old game).
+  // Only when the pool is really there, and only for games older than its look-back: an empty pool
+  // is ESPN failing, not every game ageing out, and a game graded here is graded for good WITHOUT
+  // its scorers — last night's games must wait for the loop above.
+  const inPool = new Set((events || []).map((ev) => String(ev.id)));
+  const aged = (COMP.lookBackDays + 1) * 86400e3;
+  const orphans = !inPool.size ? [] : Object.entries(store)
+    .filter(([id, e]) => !e.graded && !inPool.has(String(id)) && Date.now() - Date.parse(e.date) > aged)
+    .sort((a, b) => String(a[1].date).localeCompare(String(b[1].date))).slice(0, 6);
+  for (const [id, e] of orphans) {
+    try {
+      const comp = (await summary(id)).header?.competitions?.[0];
+      if (!comp?.status?.type?.completed) continue;
+      const home = comp.competitors.find((t) => t.homeAway === "home"), away = comp.competitors.find((t) => t.homeAway === "away");
+      if (!home || !away) continue;
+      e.actual = { h: Number(home.score) || 0, a: Number(away.score) || 0 };
+      e.graded = true; changed = true;
+    } catch { /* postponed, abandoned or ESPN is down — try again next pass */ }
   }
   if (changed) savePredStore(store);
   const rows = Object.entries(store).map(([id, e]) => {
@@ -1353,6 +1422,8 @@ export async function gradePredictions(events) {
         result, call, resultHit: call === result, exact: p.ph === h && p.pa === a, pResult,
         // Brier over the 1X2 (0 perfect, 0.667 for a flat guess)
         brier: [["home", p.wH], ["draw", p.wD], ["away", p.wA]].reduce((s, [k, q]) => s + (q - (k === result ? 1 : 0)) ** 2, 0),
+        // the same score for the line this call was frozen against, where one was kept
+        mktBrier: e.mkt ? [["home", e.mkt.pH], ["draw", e.mkt.pD], ["away", e.mkt.pA]].reduce((s, [k, q]) => s + (q - (k === result ? 1 : 0)) ** 2, 0) : null,
         over25: h + a > 2.5, over25Call: p.pOver25 != null ? p.pOver25 >= 0.5 : null, over25Hit: p.pOver25 != null ? (p.pOver25 >= 0.5) === (h + a > 2.5) : null,
         btts: h > 0 && a > 0, bttsCall: p.pBTTS != null ? p.pBTTS >= 0.5 : null, bttsHit: p.pBTTS != null ? (p.pBTTS >= 0.5) === (h > 0 && a > 0) : null,
       };
@@ -1366,12 +1437,21 @@ export async function gradePredictions(events) {
     brier: g.reduce((s, r) => s + r.grade.brier, 0) / g.length, logScore: g.reduce((s, r) => s + Math.log(Math.max(r.grade.pResult, 0.01)), 0) / g.length,
   } : { n: 0 };
   // scorer projections: every projected player with a grade, pooled across games
-  const sc = g.flatMap((r) => r.scorers ? ["home", "away"].flatMap((side) => (r.scorers[side] || []).filter((p) => p.scored != null)) : []);
+  // ...one scale at a time: the current one as soon as it has a graded game, the old one until then
+  const scaleOf = (r) => r.scorers?.v ?? 1;
+  // ...and only games whose scorer grades are real: goals with nobody named is a feed that came
+  // back empty, not a list of misses (true of 18 games graded before the hold above existed)
+  const scorerGraded = (r) => !!r.scorers?.actual && !(r.actual.h + r.actual.a > 0 && !(r.scorers.actual.home || []).length && !(r.scorers.actual.away || []).length);
+  const onNew = g.filter((r) => scorerGraded(r) && scaleOf(r) === SCORER_SCALE).reduce((n, r) => n + (r.scorers.home || []).length + (r.scorers.away || []).length, 0);
+  const scV = onNew >= 200 || !g.some((r) => scorerGraded(r) && scaleOf(r) !== SCORER_SCALE) ? SCORER_SCALE : 1; // ~17 games' worth
+  const gs = g.filter((r) => scorerGraded(r) && scaleOf(r) === scV);
+  const sc = gs.flatMap((r) => ["home", "away"].flatMap((side) => (r.scorers[side] || []).filter((p) => p.scored != null)));
   if (sc.length) {
-    const tops = g.filter((r) => r.scorers).flatMap((r) => ["home", "away"].map((side) => (r.scorers[side] || [])[0]).filter((p) => p && p.scored != null));
+    const tops = gs.flatMap((r) => ["home", "away"].map((side) => (r.scorers[side] || [])[0]).filter((p) => p && p.scored != null));
     const bucket = (lo, hi) => { const b = sc.filter((p) => p.p >= lo && p.p < hi); return b.length ? { n: b.length, projected: b.reduce((s, p) => s + p.p, 0) / b.length, actual: b.filter((p) => p.scored).length / b.length } : null; };
     stats.scorers = {
-      n: sc.length, games: g.filter((r) => r.scorers).length,
+      v: scV, current: scV === SCORER_SCALE,
+      n: sc.length, games: gs.length,
       topRate: tops.length ? tops.filter((p) => p.scored).length / tops.length : null, topN: tops.length,
       expected: sc.reduce((s, p) => s + p.p, 0), actual: sc.filter((p) => p.scored).length,
       brier: sc.reduce((s, p) => s + (p.p - (p.scored ? 1 : 0)) ** 2, 0) / sc.length,
@@ -1379,6 +1459,141 @@ export async function gradePredictions(events) {
     };
   }
   return { rows, stats };
+}
+
+// ── model health: "can I trust this?" answered from the record itself ──────────────────────────
+// Everything the Health view draws. No network — it reads the graded calls and the bet log that
+// getRecord() already holds. Every figure travels with its n, and where it can with an interval or
+// a baseline, because the failure this exists to prevent is a small sample read as a result: the
+// first twelve weeks looked like "58% right, Brier 0.545, card +17%" and were really the
+// bookmaker's own line, a card that had seen a third of its games and 21 bets.
+const HEALTH_MIN_N = 30;      // below this a rate is shown but called too small to read
+export function modelHealth(rows, days) {
+  const mean = (a) => (a.length ? a.reduce((s, x) => s + x, 0) / a.length : null);
+  // 95% half-width of a mean, from the spread of its terms
+  const half = (a) => { if (a.length < 2) return null; const m = mean(a); return 1.96 * Math.sqrt(a.reduce((s, x) => s + (x - m) ** 2, 0) / (a.length - 1) / a.length); };
+  const buckets = (items, edges) => edges.slice(0, -1).map((lo, i) => {
+    const hi = edges[i + 1], b = items.filter((x) => x.p >= lo && x.p < hi);
+    if (!b.length) return null;
+    const said = mean(b.map((x) => x.p)), got = mean(b.map((x) => (x.y ? 1 : 0)));
+    // how far "got" can sit from "said" by luck alone at this n (two standard errors)
+    return { label: `${Math.round(lo * 100)}–${Math.round(Math.min(hi, 1) * 100)}%`, n: b.length, said, got, slack: 2 * Math.sqrt(said * (1 - said) / b.length) };
+  }).filter(Boolean);
+  const g = rows.filter((r) => r.grade);
+
+  // 1X2
+  const res = { home: 0, draw: 0, away: 0 };
+  for (const r of g) res[r.grade.result]++;
+  const q = g.length ? [res.home, res.draw, res.away].map((n) => n / g.length) : null;
+  const hits = g.map((r) => (r.grade.resultHit ? 1 : 0));
+  const withLine = g.filter((r) => r.grade.mktBrier != null);
+  const diffs = withLine.map((r) => r.grade.brier - r.grade.mktBrier);
+  // a slate call IS the market line pushed through a Poisson, so against that line it can only differ
+  // in the draw share; only calls with their own input (form, ratings, xG) can show skill
+  const own = withLine.filter((r) => !/^market \(slate\)/.test(r.pred.basis || ""));
+  const byBasis = {};
+  for (const r of g) { const k = /^market \(slate\)/.test(r.pred.basis || "") ? "the market's line (slate)" : /no market/.test(r.pred.basis || "") ? "ratings, no market" : "market + the model's own inputs"; (byBasis[k] || (byBasis[k] = [])).push(r); }
+  const results = {
+    n: g.length, pending: rows.length - g.length,
+    resultRate: mean(hits), resultHalf: half(hits),
+    brier: mean(g.map((r) => r.grade.brier)), brierHalf: half(g.map((r) => r.grade.brier)),
+    // what "always quote this sample's home/draw/away rates" would have scored — generous, it is fitted to the answers
+    baseBrier: q ? 1 - q.reduce((s, x) => s + x * x, 0) : null,
+    outcomes: q ? { home: q[0], draw: q[1], away: q[2] } : null,
+    vsMarket: withLine.length ? { n: withLine.length, model: mean(withLine.map((r) => r.grade.brier)), market: mean(withLine.map((r) => r.grade.mktBrier)), diff: mean(diffs), half: half(diffs), ownN: own.length, ownDiff: mean(own.map((r) => r.grade.brier - r.grade.mktBrier)), ownHalf: half(own.map((r) => r.grade.brier - r.grade.mktBrier)) } : null,
+    noLine: g.length - withLine.length,
+    byBasis: Object.entries(byBasis).map(([basis, a]) => ({ basis, n: a.length, resultRate: mean(a.map((r) => (r.grade.resultHit ? 1 : 0))), brier: mean(a.map((r) => r.grade.brier)) })),
+    byVersion: [1, 2].map((v) => { const a = g.filter((r) => (r.v ?? 1) === v); return a.length ? { v, n: a.length, resultRate: mean(a.map((r) => (r.grade.resultHit ? 1 : 0))), brier: mean(a.map((r) => r.grade.brier)) } : null; }).filter(Boolean),
+  };
+  const calibration = {
+    x12: buckets(g.flatMap((r) => [{ p: r.pred.wH, y: r.grade.result === "home" }, { p: r.pred.wD, y: r.grade.result === "draw" }, { p: r.pred.wA, y: r.grade.result === "away" }]), [0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 1.01]),
+    over25: buckets(g.filter((r) => r.pred.pOver25 != null).map((r) => ({ p: r.pred.pOver25, y: r.grade.over25 })), [0, 0.4, 0.5, 0.6, 0.7, 1.01]),
+    btts: buckets(g.filter((r) => r.pred.pBTTS != null).map((r) => ({ p: r.pred.pBTTS, y: r.grade.btts })), [0, 0.4, 0.5, 0.6, 0.7, 1.01]),
+  };
+
+  // scorers, one block per scale — never pooled
+  const scorers = [1, 2].map((v) => {
+    const real1 = (r) => !!r.scorers?.actual && !(r.actual.h + r.actual.a > 0 && !(r.scorers.actual.home || []).length && !(r.scorers.actual.away || []).length); // gradePredictions' scorerGraded
+    const gs = g.filter((r) => real1(r) && (r.scorers.v ?? 1) === v);
+    const pts = gs.flatMap((r) => ["home", "away"].flatMap((side) => (r.scorers[side] || []).filter((p) => p.scored != null).map((p) => ({ p: p.p, y: !!p.scored }))));
+    if (!pts.length) return null;
+    const rate = mean(pts.map((x) => (x.y ? 1 : 0)));
+    // every real scorer in those games, to count how many the six-a-side lists never named
+    const real = gs.reduce((s, r) => s + (r.scorers.actual ? (r.scorers.actual.home || []).length + (r.scorers.actual.away || []).length : 0), 0);
+    return {
+      v, current: v === SCORER_SCALE, n: pts.length, games: gs.length,
+      expected: pts.reduce((s, x) => s + x.p, 0), actual: pts.filter((x) => x.y).length, realScorers: real,
+      brier: mean(pts.map((x) => (x.p - (x.y ? 1 : 0)) ** 2)),
+      // "give every listed player the same %": if the model can't beat this its ranking adds nothing
+      baseBrier: rate * (1 - rate),
+      buckets: buckets(pts, [0, 0.1, 0.2, 0.3, 0.4, 0.5, 1.01]),
+    };
+  }).filter(Boolean);
+
+  // the paper card (real-money tickets are the owner's picks, not the model's)
+  const paper = days.flatMap((d) => (d.parlays || []).filter((p) => !p.real).map((p) => ({ ...p, date: d.date })));
+  const settled = paper.filter((p) => p.settled);
+  let staked = 0, returned = 0, wins = 0;
+  for (const p of settled) { staked += p.stake; if (p.result === "win") { returned += p.payout; wins++; } else if (p.result === "push") returned += p.stake; }
+  const legs = paper.flatMap((p) => (p.legs || []).map((l) => ({ p, l })));
+  const CLOSEABLE = new Set(["Moneyline", "Total", "BTTS", "DNB", "TeamTotal", "Spread"]);
+  const closeable = legs.filter(({ l }) => CLOSEABLE.has(l.market) && l.id != null);
+  const closed = closeable.filter(({ l }) => l.closeMl != null);
+  const good = closed.filter(({ p, l }) => p.pricedAt != null && l.closeAt != null && Date.parse(l.closeAt) - p.pricedAt >= 15 * 60e3 && l.ml != null);
+  const clvPts = good.map(({ l }) => ml2prob(l.closeMl) - ml2prob(l.ml));
+  const counted = days.filter((d) => d.slate);
+  const gameDays = counted.filter((d) => d.slate.scheduled > 0);
+  const edges = legs.map(({ l }) => l.edge).filter((e) => e != null);
+  const card = {
+    days: days.length, emptyDays: days.filter((d) => !(d.parlays || []).some((p) => !p.real)).length,
+    bets: paper.length, settled: settled.length, wins, staked, profit: returned - staked, roi: staked ? (returned - staked) / staked : null,
+    // 95% range on the win rate (Wilson) — the honest width of "13 of 21"
+    winRange: settled.length ? (() => { const n = settled.length, p = wins / n, z = 1.96, d = 1 + z * z / n, c = p + z * z / (2 * n), w = z * Math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)); return [(c - w) / d, (c + w) / d]; })() : null,
+    legs: legs.length, lowScoring: legs.filter(({ l }) => /\bUnder\b/i.test(l.pick || "") || (l.market === "BTTS" && /no/i.test(l.pick || ""))).length,
+    avgEdge: mean(edges), maxEdge: edges.length ? Math.max(...edges) : null,
+    closes: { wanted: closeable.length, captured: closed.length, counted: good.length, discarded: closed.length - good.length, avgPts: mean(clvPts), half: half(clvPts), beat: clvPts.filter((c) => c > 0).length },
+    // since the log started recording when the card was built and how many games it priced
+    // a matchday is BLIND when it had games and none were still to kick off when the card was built
+    seen: counted.length ? {
+      since: counted[0].date, days: counted.length, gameDays: gameDays.length, blindDays: gameDays.filter((d) => !d.slate.upcoming).length,
+      scheduled: gameDays.reduce((s, d) => s + d.slate.scheduled, 0), upcoming: gameDays.reduce((s, d) => s + d.slate.upcoming, 0), priced: gameDays.reduce((s, d) => s + d.slate.priced, 0),
+    } : null,
+  };
+
+  // the verdicts, in plain words. Each says what it rests on; none of them rounds up.
+  const pct = (x) => `${Math.round(x * 100)}%`;
+  const verdicts = [];
+  const say = (area, level, text) => verdicts.push({ area, level, text }); // level: ok | warn | bad | wait
+  if (!results.n) say("Match results", "wait", "No graded calls yet.");
+  else {
+    const slateN = (byBasis["the market's line (slate)"] || []).length;
+    say("Match results", slateN / results.n > 0.8 ? "warn" : "ok",
+      `${pct(results.resultRate)} right over ${results.n} games (±${Math.round((results.resultHalf || 0) * 100)} points), Brier ${results.brier.toFixed(3)}. ${slateN} of ${results.n} calls are the bookmaker's own line re-expressed, so this is how good the market is, not how good the model is.`);
+    const vm = results.vsMarket;
+    if (!vm) say("Model v market", "wait", `Unmeasured: none of the ${results.n} graded calls kept the line it was made against. New calls do, from December 2026.`);
+    else if (vm.ownN < HEALTH_MIN_N) say("Model v market", "wait", `${vm.n} graded calls kept their line; only ${vm.ownN} of them had inputs of the model's own, and that is too few to read (${HEALTH_MIN_N} needed). Slate calls match the market by construction.`);
+    else say("Model v market", vm.ownDiff + (vm.ownHalf || 0) < 0 ? "ok" : vm.ownDiff - (vm.ownHalf || 0) > 0 ? "bad" : "warn",
+      `On ${vm.ownN} calls with the model's own inputs its Brier is ${vm.ownDiff < 0 ? "better" : "worse"} than the line's by ${Math.abs(vm.ownDiff).toFixed(3)} (±${(vm.ownHalf || 0).toFixed(3)})${Math.abs(vm.ownDiff) <= (vm.ownHalf || 0) ? " — inside the noise" : ""}.`);
+  }
+  for (const s of scorers) {
+    const off = s.actual / s.expected;
+    const level = s.n < 200 ? "wait" : Math.abs(off - 1) > 0.25 ? "bad" : s.brier >= s.baseBrier ? "warn" : "ok";
+    say(s.current ? "Scorers" : "Scorers (old scale)", level,
+      `${s.current ? "" : "Before the December 2026 fix: "}${s.expected.toFixed(0)} scorers projected, ${s.actual} scored (${s.n} players, ${s.games} games). ${Math.abs(off - 1) > 0.25 ? "The %s are not honest" : "The scale is honest"}${s.n < 200 ? ", on a small sample" : ""}; Brier ${s.brier.toFixed(3)} v ${s.baseBrier.toFixed(3)} for giving every listed player the same % — ${s.brier < s.baseBrier - 0.003 ? "the ranking adds a little" : "the ranking adds almost nothing"}. Display-only.`);
+  }
+  if (!scorers.some((s) => s.current)) say("Scorers", "wait", "No game graded on the new scale yet.");
+  if (!card.settled) say("The card", "wait", "No settled paper bets yet.");
+  else say("The card", card.settled < 100 ? "wait" : card.roi > 0 ? "ok" : "bad",
+    `${card.wins} of ${card.settled} paper bets won (${card.profit >= 0 ? "+" : "−"}$${Math.abs(card.profit).toFixed(2)} on $${card.staked.toFixed(0)}). The win rate could honestly be anywhere from ${pct(card.winRange[0])} to ${pct(card.winRange[1])}${card.settled < 100 ? " — far too few to call it profitable or not" : ""}.`);
+  if (card.legs >= 8 && card.lowScoring / card.legs > 0.7) say("Card lean", "warn",
+    `${card.lowScoring} of ${card.legs} picks are Unders or BTTS No, on claimed edges averaging ${(100 * (card.avgEdge || 0)).toFixed(1)} points. Check the totals calibration below: where the model's goal %s miss by more than that edge, the lean is its own error, not the market's.`);
+  const cl = card.closes;
+  if (cl.wanted) say("Closing line", cl.counted >= HEALTH_MIN_N ? (cl.avgPts > 0 ? "ok" : "bad") : "wait",
+    cl.counted ? `${cl.counted} of ${cl.wanted} legs have a real close: ${cl.avgPts >= 0 ? "+" : "−"}${Math.abs(cl.avgPts * 100).toFixed(1)} points on average, ${cl.beat} beat it${cl.counted < HEALTH_MIN_N ? ` — too few to read (${HEALTH_MIN_N} needed)` : ""}.`
+      : `Unmeasured: 0 of ${cl.wanted} legs have a usable close${cl.discarded ? ` (${cl.discarded} were stored, but written by the same run that priced the bet, so they compare a price with itself)` : ""}.`);
+  if (card.seen?.gameDays) say("Card coverage", card.seen.gameDays < 10 ? "wait" : card.seen.upcoming / card.seen.scheduled < 0.7 ? "warn" : "ok", `Since ${card.seen.since}: ${card.seen.upcoming} of ${card.seen.scheduled} games were still to kick off when the card was built, and ${card.seen.priced} could be priced. ${card.seen.blindDays} of ${card.seen.gameDays} matchdays were built too late to see any game.`);
+  else say("Card coverage", "wait", "Not counted before December 2026 — until then a day with no bets could not be told apart from a card built after every game had kicked off.");
+  return { asOf: Date.now(), minN: HEALTH_MIN_N, results, calibration, scorers, card, verdicts };
 }
 
 // grade saved pregame projections against the actual final box score (corners total + total
@@ -1434,7 +1649,7 @@ export async function getRecord() {
     const log = bl.readLog();
     const projAccuracy = await getProjectionAccuracy().catch(() => null);
     const predictions = await gradePredictions(await fixturePool().catch(() => []));
-    const data = { stats: bl.stats(), recent: bl.statsRecent(7), projAccuracy, goalsBias: bl.goalsBias(), predictions, days: (log.days || []).slice().reverse() }; // newest first
+    const data = { stats: bl.stats(), recent: bl.statsRecent(7), projAccuracy, goalsBias: bl.goalsBias(), predictions, health: modelHealth(predictions.rows, log.days || []), days: (log.days || []).slice().reverse() }; // newest first
     recordCache = { at: now, data };
     return data;
   } catch (e) {

@@ -960,3 +960,16 @@ button.xgchip { cursor: pointer; color: var(--accent); border-color: color-mix(i
 .compact .kchip .pbadge { padding: 2px 3px; font-size: 8.5px; }
 /* the new chips are buttons: a keyboard focus ring in the accent, square like everything else */
 .kchip:focus-visible, button.xgchip:focus-visible, .mtabs .stab:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+/* ── model health: one verdict per row — a status tag, what it is about, and what the record supports ── */
+.hv { display: grid; grid-template-columns: 62px 118px minmax(0, 1fr); gap: 10px; align-items: start; padding: 7px 0; border-top: 1px solid var(--line); font: 500 11.5px/1.45 var(--disp); color: var(--sub); }
+.card-h + .hv { border-top: 0; }
+.hv-l { font: 700 9px/1 var(--mono); letter-spacing: .8px; text-align: center; padding: 4px 2px; border: 1px solid currentColor; white-space: nowrap; }
+.hv-l.ok { color: var(--pos); } .hv-l.warn { color: var(--warn); } .hv-l.bad { color: var(--neg); } .hv-l.wait { color: var(--dim); }
+.hv-a { color: var(--text); font-weight: 700; }
+.hv-key { margin: 8px 0 0; }
+.health .gk .est { max-width: 64%; white-space: normal; }
+.gk .est.neg { color: var(--neg); }
+/* at phone width the sentence takes the full row under its tag and subject */
+.compact .hv { grid-template-columns: 62px minmax(0, 1fr); }
+.compact .hv-t { grid-column: 1 / -1; }

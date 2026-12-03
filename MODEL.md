@@ -22,6 +22,7 @@ neutral prior `AVG_TEAM = 1.35` goals per team.
 1. **Market base.** From the over/under total `T` and the de-vigged win probabilities,
    split the total by the favourite's edge:
    `sup = 2.2 × (P(home) − P(away))`, `λ_home = (T + sup)/2`, `λ_away = (T − sup)/2`.
+   (The slate's quick call no longer uses the 2.2 line — see §6, Model health.)
 2. **Blend in recent form** (FotMob xG from each club's last three competitive games, any
    competition): `λ = 0.55 × λ_market + 0.45 × xgPrior`, where
    `xgPrior_home = mean(home xG created, away xG conceded)`, mirrored for the away side.
@@ -251,6 +252,35 @@ calibration check by band (do players given 20–40% actually score about 30% of
 A model showing 90% would mean a bug, not brilliance. Success looks like the 1X2 Brier
 trending down toward ~0.55, the result rate above the book's, and CLV positive across
 dozens of bets. Green ticks everywhere is a warning sign.
+
+### Model health (`modelHealth()` in `lib.mjs`, Bets › Model health)
+The December 2026 audit of the first 361 graded calls and 21 settled bets found that most of
+what the scorecards showed could not bear the weight being put on it, and the Health view
+exists so that is visible without a script:
+
+- **The 1X2 score was the market's.** 369 of 379 calls were the slate's re-expression of the
+  bookmaker's line, and no call kept the line it was made against, so "model v market" had no
+  answer. Every new freeze stores the de-vigged line (`mkt`); it is written at first freeze
+  only and never filled in later. A slate call tracks the market by construction — only calls
+  with the model's own inputs can show skill.
+- **The slate's favourites were flattened.** `sup = 2.2 × (pH − pA)` is a straight line
+  through a curve: sides the model put at 60–70% won 77%. The slate now solves for the
+  supremacy whose own 1X2 reproduces the market's gap (`ratesForMarket`). Backtest on the same
+  games: Brier 0.548 → 0.544 (−0.004 ± 0.004) — a distortion removed, not a proven gain.
+  `scorePrediction` (the pick path) still uses 2.2; changing it changes the card.
+- **Scorer %s were far too high** (744 projected, 450 scored; 50%+ players scored 27%). They
+  are now shrunk toward a squad prior — 7 phantom games at 0.08 xG, fitted on 3,733 graded
+  projections and stable with each league held out. That makes the scale honest; it does
+  not make the ranking good (Brier 0.103 v 0.106 for one flat %). The grader also used to
+  mark every listed player a miss when FotMob's shot map came back empty (18 of 337 games);
+  those games are now left out of the scorer numbers, and a new one waits and retries.
+- **Closing-line value had never been measured.** All seven stored closes were written by
+  the run that priced the bet. A close now counts only if read ≥15 minutes after the bet's
+  price and before kickoff, and the last look before kickoff replaces an earlier one.
+- **The card had seen a third of its games** (71 of 240): it was built at 10:00 Los Angeles,
+  after most European kickoffs, by a publisher that ran every ~5 hours. See ARCHITECTURE.md.
+
+Old and new regimes are tagged (`v` on a call, `scorers.v` on a list) and never pooled.
 
 ---
 
