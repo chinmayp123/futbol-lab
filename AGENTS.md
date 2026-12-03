@@ -140,13 +140,21 @@ corners line, Dortmund's players on Bayern's page.
 
 ---
 
-## Current state (September 2026)
+## Current state (December 2026)
 
 Working: the website (Firestore + GitHub Actions publisher + Vercel live functions) for the
 Premier League, LaLiga, the Champions League and the Nations League (no card — see
 DATA_SOURCES.md), live tracking, xG, pitch with lineups and shot map,
 five tabs, the card with its guards, the bet record with CLV, the model scorecard with scorer
-grading, installers, cross-competition form and projections.
+grading, **Bets › Model health** (what the record does and doesn't support — MODEL.md §6),
+installers, cross-competition form and projections.
+
+Read MODEL.md's "Model health" before trusting any number in the record: as of December 2026
+the 1X2 score is the market's own, model-v-market and closing-line value are both unmeasured
+(collection started then), and the card had priced a third of its games. The publisher now
+loops inside one workflow run; if you touch `publish.yml`, never hand the odds keys to a
+`live` process, and never run `publisher/publish.mjs` by hand to "test" — it writes the
+training set.
 
 Next competition: **MLS** (ESPN `usa.1`, Odds API `soccer_usa_mls`, OddsPapi 242, FanDuel
 141 — conference tables, plus a playoff bracket the renderer doesn't draw yet). Those ids

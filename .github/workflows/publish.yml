@@ -1,11 +1,30 @@
 # Publisher: runs the data layer every 5 minutes and writes the views to Firestore for the website
 # (see publisher/publish.mjs). One pass per competition — the data layer picks its competition when
-# it loads. Free — Actions minutes are unlimited on a public repo. Caveats: GitHub often starts
-# scheduled runs 5–20 minutes late, and it pauses a schedule after 60 days with no commits.
+# it loads. Free — Actions minutes are unlimited on a public repo.
+#
+# Why one run LOOPS instead of the schedule firing every 5 minutes: it never did. GitHub drops
+# scheduled runs on busy shared runners, and from 12 September to 2 December 2026 this workflow's
+# "*/5" cron started 400 times — a median 4h46m apart, 18h at worst — where it should have started
+# about 23,000 times. Everything that depends on being there at the right minute quietly failed:
+# the card was built after 169 of 240 games had kicked off, not one closing price was caught inside
+# its 45-minute window (the seven on file were written by the run that priced the bet), and calls
+# aged out of the fixture pool ungraded.
+#
+# So a run now does a pass every PASS_EVERY seconds for LOOP_MINUTES, then starts its own successor
+# (workflow_dispatch is one of the two events GITHUB_TOKEN is allowed to trigger). The schedule
+# stays as the restart: if a chain ever breaks, the next scheduled run — whenever GitHub gets to it
+# — begins a new one. The concurrency group keeps it to one run at a time, with at most one waiting.
+#
+# This is the cadence the publisher was written for, but it is ~60× what it actually ran at for its
+# first twelve weeks. Watch the first day: Firestore's free quota (20k writes a day; the publisher
+# skips unchanged snapshots), and whether ESPN or FotMob start refusing. To fall back, set
+# LOOP_MINUTES to 0 — each run then does a single pass, as before.
+# GitHub still pauses a schedule after 60 days with no commits.
 name: publish
 on:
   schedule:
-    - cron: "*/5 * * * *"
+    # the restart, not the heartbeat: a run that is already looping makes this one wait its turn
+    - cron: "17 * * * *"
   workflow_dispatch:
 
 # one run at a time: the publisher is the only writer of the records, so runs must never overlap
@@ -13,13 +32,19 @@ concurrency:
   group: publish
   cancel-in-progress: false
 
+permissions:
+  contents: read
+  actions: write   # to start the next run of this workflow
+
 jobs:
   publish:
     runs-on: ubuntu-latest
-    timeout-minutes: 14
+    timeout-minutes: 75
     env:
       # keep in step with SITE_COMPETITIONS in competition.mjs
       COMPETITIONS: "epl laliga ucl unl"
+      LOOP_MINUTES: "50"
+      PASS_EVERY: "300"
       FUTBOL_PUBLISHER_EMAIL: ${{ secrets.FUTBOL_PUBLISHER_EMAIL }}
       FUTBOL_PUBLISHER_PASSWORD: ${{ secrets.FUTBOL_PUBLISHER_PASSWORD }}
     steps:
@@ -31,19 +56,33 @@ jobs:
           cache-dependency-path: publisher/package-lock.json
       - run: npm ci --prefix publisher
 
-      # a competition that fails doesn't stop the others; the step still fails so it shows up
-      - name: Live (free feeds only, no odds keys)
+      # Each pass: every competition's live step, then every competition's keyed step — a fresh
+      # process each, as the publisher assumes. A competition that fails doesn't stop the others or
+      # the loop; the step still fails at the end so it shows up.
+      # The odds keys arrive under other names and are handed ONLY to the keyed processes, so the
+      # live step still runs without them (publish.mjs: "the workflow gives this step NO odds keys").
+      - name: Publish (live, then card / builder / closing prices) every 5 minutes
+        env:
+          KEYED_ODDS_API_KEY: ${{ secrets.ODDS_API_KEY }}
+          KEYED_ODDSPAPI_KEY: ${{ secrets.ODDSPAPI_KEY }}
         run: |
           status=0
-          for c in $COMPETITIONS; do COMPETITION=$c node publisher/publish.mjs live || status=1; done
+          end=$(( SECONDS + LOOP_MINUTES * 60 ))
+          while :; do
+            pass=$SECONDS
+            for c in $COMPETITIONS; do COMPETITION=$c node publisher/publish.mjs live || status=1; done
+            for c in $COMPETITIONS; do
+              COMPETITION=$c ODDS_API_KEY="$KEYED_ODDS_API_KEY" ODDSPAPI_KEY="$KEYED_ODDSPAPI_KEY" node publisher/publish.mjs keyed || status=1
+            done
+            wait=$(( pass + PASS_EVERY - SECONDS ))
+            if [ $(( SECONDS + (wait > 0 ? wait : 0) )) -ge "$end" ]; then break; fi
+            if [ "$wait" -gt 0 ]; then sleep "$wait"; fi
+          done
           exit $status
 
-      - name: Card, builder, closing prices (odds keys, rationed per competition)
-        if: ${{ !cancelled() }}
-        run: |
-          status=0
-          for c in $COMPETITIONS; do COMPETITION=$c node publisher/publish.mjs keyed || status=1; done
-          exit $status
+      # hand over to the next run even if a pass failed; a cancelled run is someone stopping the chain
+      - name: Start the next run
+        if: ${{ !cancelled() && env.LOOP_MINUTES != '0' }}
         env:
-          ODDS_API_KEY: ${{ secrets.ODDS_API_KEY }}
-          ODDSPAPI_KEY: ${{ secrets.ODDSPAPI_KEY }}
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run publish.yml --ref "${{ github.ref_name }}" || echo "could not start the next run; the schedule will"

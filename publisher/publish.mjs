@@ -36,6 +36,7 @@ if (MODE !== "live" && MODE !== "keyed") {
 }
 
 const MIN = 60e3, HOUR = 60 * MIN;
+const CARD_LEAD = 3 * HOUR;   // build the card this long before the day's first kickoff, if that's before 10:00 LA
 const BUILD_BUDGET = 150e3; // stop starting match builds after this; the next run is 5 minutes away
 const CLOSE_MARKETS = new Set(["Moneyline", "Total", "BTTS", "DNB", "TeamTotal", "Spread"]); // what captureClosing can price
 const started = Date.now();
@@ -151,7 +152,17 @@ async function keyed() {
   const slate = (await fb.readJson(["view", "slate"]))?.matches || [];
   const nextKick = slate.filter((m) => m.state === "pre").map((m) => Date.parse(m.date)).filter((k) => k > now).sort((a, b) => a - b)[0] ?? null;
 
-  if (jobs.cardDate !== la.date && la.hour >= 10) {
+  // The card is due at 10:00 Los Angeles — or CARD_LEAD before the day's first kickoff, when that
+  // comes sooner. 10:00 was the World Cup's hour (North American kickoffs). For a European league it
+  // is 18:00–19:00 on the continent: every Saturday 15:00 game has finished, and the card can only
+  // price games still to kick off. Over its first twelve weeks here it saw 71 of 240 games and was
+  // blind on 35 of 67 matchdays; "empty card" mostly meant "nothing left to price", not "the guards
+  // said no". This changes WHEN the card looks, not what it accepts — no band or guard moves — but it
+  // does mean more picks, because weekend slates get priced for the first time.
+  const firstKickToday = slate.filter((m) => m.state === "pre").map((m) => Date.parse(m.date))
+    .filter((k) => k > now && laClock(k).date === la.date).sort((a, b) => a - b)[0] ?? null;
+  const cardDue = la.hour >= 10 || (firstKickToday != null && now >= firstKickToday - CARD_LEAD);
+  if (jobs.cardDate !== la.date && cardDue) {
     // the morning card (morning.mjs's job): settle, build, record — and the builder from the same fetches
     await betlog.settle().catch(() => {});
     const card = await parlays.generateDailyParlays(10);
@@ -169,14 +180,20 @@ async function keyed() {
     say("pre-kickoff card + builder refresh");
   }
 
-  // closing prices (CLV) for pending legs inside captureClosing's window (45 min before → 30 after
-  // kickoff), at most every 30 min, so a fresh process doesn't re-spend OddsPapi calls on every run
+  // closing prices (CLV) for pending legs inside captureClosing's window (45 min before kickoff, never
+  // after it), at most every 20 min, so a fresh process doesn't re-spend OddsPapi calls on every run.
+  // A leg wants a close if it has none, or has only an early one and kickoff is now inside CLV_FINAL
+  // (betlog.mjs: the last look before kickoff wins) — two looks a game at most.
   const kickOf = new Map(slate.map((m) => [String(m.id), Date.parse(m.date)]));
   const waiting = (betlog.readLog().days || [])
-    .flatMap((d) => d.parlays || []).filter((p) => !p.settled).flatMap((p) => p.legs || [])
-    .filter((l) => l.closeMl == null && CLOSE_MARKETS.has(l.market) && kickOf.has(String(l.id)))
-    .filter((l) => { const k = kickOf.get(String(l.id)); return now >= k - 45 * MIN && now <= k + 30 * MIN; });
-  if (waiting.length && (!jobs.closingAt || now - jobs.closingAt >= 30 * MIN)) {
+    .flatMap((d) => d.parlays || []).filter((p) => !p.settled && !(p.pricedAt != null && now - p.pricedAt < betlog.CLV_MIN_GAP)).flatMap((p) => p.legs || [])
+    .filter((l) => CLOSE_MARKETS.has(l.market) && kickOf.has(String(l.id)))
+    .filter((l) => {
+      const k = kickOf.get(String(l.id));
+      if (now < k - betlog.CLV_BEFORE || now >= k) return false;
+      return l.closeMl == null || (l.closeAt != null && Date.parse(l.closeAt) < k - betlog.CLV_FINAL && now >= k - betlog.CLV_FINAL);
+    });
+  if (waiting.length && (!jobs.closingAt || now - jobs.closingAt >= 20 * MIN)) {
     jobs.closingAt = now;
     say("closing prices:", JSON.stringify(await betlog.captureClosing()));
   }

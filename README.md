@@ -53,9 +53,9 @@ npm run dist        # Windows installer into dist/
 The browser can't run the data layer (the feeds refuse cross-origin calls and the odds keys
 would be public), so it runs elsewhere, all on free tiers:
 
-- **GitHub Actions** (`.github/workflows/publish.yml`, every 5 minutes) runs
+- **GitHub Actions** (`.github/workflows/publish.yml`, a looping run that passes every 5 minutes) runs
   `publisher/publish.mjs` once per competition: the slate, match views, table and record
-  without odds keys, then a rationed keyed step for the 10:00 Pacific card, the builder and
+  without odds keys, then a rationed keyed step for the day's card (10:00 Pacific, or 3 h before the first kickoff if sooner), the builder and
   closing prices. It writes to **Firestore** (project `champions-league-a650f`, one subtree
   per competition, locked down by `firestore.rules`).
 - **Vercel** (`api/live/<competition>.mjs`) builds a fresh match view on demand for a game
